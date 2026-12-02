@@ -1,8 +1,11 @@
 package com.videonic.lite.player
 
+import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,12 +31,54 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
+import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import com.videonic.lite.MainActivity
+
+private class VisibleMediaNotificationProvider(context:Context) : MediaNotification.Provider {
+    private val appContext=context.applicationContext
+    private val delegate=DefaultMediaNotificationProvider(context).apply {
+        setSmallIcon(com.videonic.lite.R.drawable.ic_notification_media)
+    }
+
+    override fun createNotification(
+        mediaSession:MediaSession,
+        mediaButtonPreferences:ImmutableList<CommandButton>,
+        actionFactory:MediaNotification.ActionFactory,
+        onNotificationChangedCallback:MediaNotification.Provider.Callback
+    ):MediaNotification {
+        val result=delegate.createNotification(mediaSession,mediaButtonPreferences,
+            actionFactory,onNotificationChangedCallback)
+        result.notification.color=notificationAccent()
+        result.notification.visibility=Notification.VISIBILITY_PUBLIC
+        return result
+    }
+
+    override fun handleCustomCommand(mediaSession:MediaSession,
+        action:String,extras:android.os.Bundle):Boolean =
+        delegate.handleCustomCommand(mediaSession,action,extras)
+
+    private fun notificationAccent():Int {
+        val prefs=appContext.getSharedPreferences("videonic",Context.MODE_PRIVATE)
+        return when(prefs.getString("theme_color","red")) {
+            "blue" -> Color.rgb(37,99,235)
+            "purple" -> Color.rgb(124,58,237)
+            "green" -> Color.rgb(21,128,61)
+            "sunset" -> Color.rgb(232,93,4)
+            "custom" -> runCatching {
+                Color.parseColor(prefs.getString("custom_theme_color","#F97316"))
+            }.getOrDefault(Color.rgb(232,93,4))
+            else -> Color.rgb(229,9,20)
+        }
+    }
+}
 
 /**
  * V15 safe decoder transition: prepare first, swap on READY, rollback on error.
@@ -96,9 +141,9 @@ class VideonicPlaybackService : MediaSessionService() {
             ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this),MediaParserExtractorAdapter.FACTORY)
         } else DefaultMediaSourceFactory(this,extractors)
         return ExoPlayer.Builder(this, renderers, mediaSources).build().apply {
-            // Prefer a close existing keyframe in sparse-GOP files. This makes seeking
-            // faster/less prone to stalling, but it cannot make an unindexed stream seekable.
-            setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            // Never select a sync frame after the requested time; some MKVs have
+            // widely spaced keyframes and CLOSEST_SYNC can jump playback forward.
+            setSeekParameters(SeekParameters.EXACT)
             setAudioAttributes(
                 AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true
@@ -281,6 +326,7 @@ class VideonicPlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        setMediaNotificationProvider(VisibleMediaNotificationProvider(this))
         val mode = prefs.getString(EXTRA_MODE, "auto") ?: "auto"
         val fallback = prefs.getBoolean(EXTRA_FALLBACK, true)
         val player = makePlayer(mode, fallback)

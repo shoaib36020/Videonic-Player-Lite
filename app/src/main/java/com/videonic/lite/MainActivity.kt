@@ -17,6 +17,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.graphics.Color as AndroidColor
 import androidx.compose.material3.ModalBottomSheet
 import android.os.Environment
 import android.os.StatFs
@@ -49,6 +50,11 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -71,6 +77,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -111,10 +118,9 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.videonic.lite.data.LocalLibrary
 import com.videonic.lite.data.LocalVideo
+import com.videonic.lite.data.LegacyRecycleBin
 import com.videonic.lite.data.VideoRepository
-import com.videonic.lite.ui.SecurePrivateFolder
 import com.videonic.lite.ui.FeedbackScreen
-import com.videonic.lite.security.PrivateVault
 import com.videonic.lite.player.VideonicPlaybackService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -127,8 +133,60 @@ import kotlin.math.abs
 // VIDEONIC_PLAYER_V15_STABILITY_SHEETS_GESTURES
 // VIDEONIC_UI_V7_PLAYLISTS_SETTINGS_FAVORITES_VAULT_TRASH
 // VIDEONIC_QUALITY_UPDATE_V1
-private val Accent = Color(0xFF2563EB)
+private val Accent: Color
+    @Composable get() = MaterialTheme.colorScheme.primary
 private val Pale = Color(0xFFF3F5FB)
+private data class ThemeColorOption(
+    val id:String,
+    val label:String,
+    val primary:Color,
+    val darkPrimary:Color,
+    val secondary:Color,
+    val darkSecondary:Color,
+    val swatchColors:List<Color> = listOf(primary,primary)
+)
+private val ThemeColorOptions = listOf(
+    ThemeColorOption("red","Red",Color(0xFFE50914),Color(0xFFB91C1C),
+        Color(0xFFB91C1C),Color(0xFFFF9A9E)),
+    ThemeColorOption("blue","Blue",Color(0xFF2563EB),Color(0xFF82A9FF),
+        Color(0xFF4F46E5),Color(0xFFA5B4FC)),
+    ThemeColorOption("purple","Purple",Color(0xFF7C3AED),Color(0xFFC4A1FF),
+        Color(0xFF9333EA),Color(0xFFD8B4FE)),
+    ThemeColorOption("green","Green",Color(0xFF15803D),Color(0xFF63D88D),
+        Color(0xFF0F766E),Color(0xFF5EEAD4)),
+    ThemeColorOption("teal","Teal",Color(0xFF0F766E),Color(0xFF6DD6C9),
+        Color(0xFF0369A1),Color(0xFF7DD3FC)),
+    ThemeColorOption("sunset","Sunset",Color(0xFFE85D04),Color(0xFFFFAA6B),
+        Color(0xFF9333EA),Color(0xFFCE9BFF),listOf(Color(0xFFF97316),Color(0xFF9333EA)))
+)
+private fun parseThemeHex(value:String):Int? {
+    val digits=value.removePrefix("#")
+    if(!digits.matches(Regex("[0-9A-Fa-f]{6}"))) return null
+    return runCatching { AndroidColor.parseColor("#$digits") }.getOrNull()
+}
+private fun themeHex(color:Int):String=String.format(Locale.US,"#%06X",color and 0xFFFFFF)
+private fun customThemeColorOption(hex:String):ThemeColorOption {
+    val color=parseThemeHex(hex) ?: AndroidColor.parseColor("#F97316")
+    val hsv=FloatArray(3)
+    AndroidColor.colorToHSV(color,hsv)
+    val darkPrimary=hsv.clone().apply {
+        this[1]=(this[1]*.72f).coerceIn(.35f,.85f)
+        this[2]=.88f
+    }
+    val secondary=hsv.clone().apply {
+        this[0]=(this[0]+38f)%360f
+        this[1]=(this[1]*.78f).coerceIn(.45f,.9f)
+    }
+    val darkSecondary=secondary.clone().apply {
+        this[1]=(this[1]*.72f).coerceIn(.35f,.8f)
+        this[2]=.84f
+    }
+    val primaryColor=Color(color)
+    val secondaryColor=Color(AndroidColor.HSVToColor(secondary))
+    return ThemeColorOption("custom","Custom",primaryColor,
+        Color(AndroidColor.HSVToColor(darkPrimary)),secondaryColor,
+        Color(AndroidColor.HSVToColor(darkSecondary)),listOf(primaryColor,secondaryColor))
+}
 // Text tones follow MaterialTheme, including System Dark mode.
 private val Ink: Color
     @Composable get() = MaterialTheme.colorScheme.onBackground
@@ -143,6 +201,20 @@ private object VideoThumbnailCache {
     }
     fun get(key:String):Bitmap?=cache.get(key)?.takeUnless { it.isRecycled }
     fun put(key:String,bitmap:Bitmap) { if(!bitmap.isRecycled) cache.put(key,bitmap) }
+}
+private fun loadVideoThumbnail(context:Context,uri:Uri,width:Int,height:Int):Bitmap? {
+    val resolver=context.contentResolver
+    return if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.Q) {
+        resolver.loadThumbnail(uri,android.util.Size(width,height),null)
+    } else {
+        @Suppress("DEPRECATION")
+        MediaStore.Video.Thumbnails.getThumbnail(
+            resolver,
+            android.content.ContentUris.parseId(uri),
+            MediaStore.Video.Thumbnails.MINI_KIND,
+            null
+        )
+    }
 }
 // A preference only: the active codec depends on the device, file, and available decoders.
 private fun decoderModeLabel(mode:String):String=when(mode) {
@@ -171,19 +243,9 @@ private fun resolutionLabel(width:Int,height:Int):String {
     }
 }
 
-// Resolution colors are intentionally distinct across Videos and Recent.
+// Resolution labels use the selected app accent consistently across screens.
 @Composable
-private fun qualityTint(width:Int,height:Int):Color {
-    val dark=MaterialTheme.colorScheme.background.luminance()<.22f
-    return when(resolutionLabel(width,height)) {
-        "4K" -> if(dark) Color(0xFFFFD16B) else Color(0xFFC05B04)
-        "2K" -> if(dark) Color(0xFFD6ADFF) else Color(0xFF7C3AED)
-        "1080p" -> if(dark) Color(0xFF92BAFF) else Color(0xFF2563EB)
-        "720p" -> if(dark) Color(0xFF77E1C7) else Color(0xFF078A78)
-        "480p" -> if(dark) Color(0xFF80D1E5) else Color(0xFF087A98)
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-}
+private fun qualityTint(width:Int,height:Int):Color = MaterialTheme.colorScheme.primary
 
 @Composable
 private fun QualityInline(width:Int,height:Int,fontSize: androidx.compose.ui.unit.TextUnit=12.sp) {
@@ -200,25 +262,185 @@ private fun parentPage(page:String?):String?=when {
     else -> null
 }
 
+private sealed class VideoFileMutation {
+    data class Rename(val video:LocalVideo,val filename:String):VideoFileMutation()
+    data class Delete(val videos:List<LocalVideo>):VideoFileMutation()
+    data class Trash(val videos:List<LocalVideo>):VideoFileMutation()
+}
+
+private sealed class VideoMutationResult {
+    data class Changed(val changedIds:Set<Long>):VideoMutationResult()
+    data class ConsentRequired(val remaining:VideoFileMutation,val changedIds:Set<Long>):VideoMutationResult()
+    data class Recoverable(val sender:android.content.IntentSender,val remaining:VideoFileMutation,
+        val changedIds:Set<Long>):VideoMutationResult()
+    data class DocumentPickerRequired(val rename:VideoFileMutation.Rename):VideoMutationResult()
+    data class Failed(val error:Throwable,val changedIds:Set<Long>):VideoMutationResult()
+}
+
+private fun executeVideoMutation(context:Context,mutation:VideoFileMutation):VideoMutationResult {
+    val resolver=context.contentResolver
+    if(mutation is VideoFileMutation.Rename) {
+        return try {
+            val uri=mutation.video.uri
+            val changed=when {
+                DocumentsContract.isDocumentUri(context,uri) ->
+                    DocumentsContract.renameDocument(resolver,uri,mutation.filename)!=null
+                Build.VERSION.SDK_INT<=28 -> {
+                    val source=java.io.File(mutation.video.legacyPath)
+                    val parent=source.parentFile
+                        ?: throw IOException("The original video folder is unavailable")
+                    val destination=java.io.File(parent,mutation.filename)
+                    if(!source.isFile) throw IOException("The original video file is unavailable")
+                    if(source.absoluteFile==destination.absoluteFile) true
+                    else if(destination.exists()) throw IOException("A video with that name already exists")
+                    else if(!source.renameTo(destination)) throw IOException("Android could not rename the video")
+                    else {
+                        android.media.MediaScannerConnection.scanFile(context,
+                            arrayOf(source.absolutePath,destination.absolutePath),arrayOf(null,null),null)
+                        true
+                    }
+                }
+                else -> resolver.update(uri,ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME,mutation.filename)
+                },null,null)>0
+            }
+            if(changed) VideoMutationResult.Changed(setOf(mutation.video.id))
+            else if(Build.VERSION.SDK_INT>=30)
+                VideoMutationResult.ConsentRequired(mutation,setOf())
+            else VideoMutationResult.Failed(IOException("Android did not rename the selected video"),setOf())
+        } catch(error:android.app.RecoverableSecurityException) {
+            VideoMutationResult.Recoverable(error.userAction.actionIntent.intentSender,mutation,setOf())
+        } catch(error:IllegalArgumentException) {
+            if(Build.VERSION.SDK_INT>=29 && error.message.orEmpty()
+                    .contains("Primary directory",ignoreCase=true))
+                VideoMutationResult.DocumentPickerRequired(mutation)
+            else VideoMutationResult.Failed(error,setOf())
+        } catch(error:SecurityException) {
+            if(Build.VERSION.SDK_INT>=30) VideoMutationResult.ConsentRequired(mutation,setOf())
+            else VideoMutationResult.Failed(error,setOf())
+        } catch(error:Exception) {
+            VideoMutationResult.Failed(error,setOf())
+        }
+    }
+
+    if(mutation is VideoFileMutation.Trash) {
+        val changedIds=mutableSetOf<Long>()
+        val bin=LegacyRecycleBin(context)
+        mutation.videos.forEachIndexed { index,video ->
+            var staged:LegacyRecycleBin.Entry?=null
+            try {
+                staged=bin.stage(video)
+                val changed=if(DocumentsContract.isDocumentUri(context,video.uri))
+                    DocumentsContract.deleteDocument(resolver,video.uri)
+                else resolver.delete(video.uri,null,null)>0
+                if(changed) changedIds+=video.id
+                else {
+                    if(Build.VERSION.SDK_INT>=30) {
+                        return VideoMutationResult.ConsentRequired(
+                            VideoFileMutation.Trash(mutation.videos.drop(index)),changedIds)
+                    }
+                    bin.remove(staged)
+                    return VideoMutationResult.Failed(
+                        IOException("Android did not move ${video.title} to Recycle Bin"),changedIds)
+                }
+            } catch(error:android.app.RecoverableSecurityException) {
+                val remaining=mutation.videos.drop(index)
+                return VideoMutationResult.Recoverable(error.userAction.actionIntent.intentSender,
+                    VideoFileMutation.Trash(remaining),changedIds)
+            } catch(error:Exception) {
+                if(error is SecurityException && Build.VERSION.SDK_INT>=30 && staged!=null) {
+                    return VideoMutationResult.ConsentRequired(
+                        VideoFileMutation.Trash(mutation.videos.drop(index)),changedIds)
+                }
+                staged?.let { runCatching { bin.remove(it) }.onFailure(error::addSuppressed) }
+                return VideoMutationResult.Failed(error,changedIds)
+            }
+        }
+        return VideoMutationResult.Changed(changedIds)
+    }
+
+    val changedIds=mutableSetOf<Long>()
+    val deleteMutation=mutation as VideoFileMutation.Delete
+    deleteMutation.videos.forEachIndexed { index,video ->
+        try {
+            val uri=video.uri
+            val changed=if(DocumentsContract.isDocumentUri(context,uri))
+                DocumentsContract.deleteDocument(resolver,uri)
+            else resolver.delete(uri,null,null)>0
+            if(changed) changedIds+=video.id
+            else if(Build.VERSION.SDK_INT>=30) {
+                val remaining=deleteMutation.videos.drop(index).filter { it.id !in changedIds }
+                return VideoMutationResult.ConsentRequired(VideoFileMutation.Delete(remaining),changedIds)
+            } else return VideoMutationResult.Failed(
+                IOException("Android did not delete ${video.title}"),changedIds)
+        } catch(error:android.app.RecoverableSecurityException) {
+            val remaining=deleteMutation.videos.drop(index).filter { it.id !in changedIds }
+            return VideoMutationResult.Recoverable(error.userAction.actionIntent.intentSender,
+                VideoFileMutation.Delete(remaining),changedIds)
+        } catch(error:SecurityException) {
+            val remaining=deleteMutation.videos.drop(index).filter { it.id !in changedIds }
+            if(Build.VERSION.SDK_INT>=30)
+                return VideoMutationResult.ConsentRequired(VideoFileMutation.Delete(remaining),changedIds)
+            return VideoMutationResult.Failed(error,changedIds)
+        } catch(error:Exception) {
+            return VideoMutationResult.Failed(error,changedIds)
+        }
+    }
+    return VideoMutationResult.Changed(changedIds)
+}
+
 
 class MainActivity : ComponentActivity() {
     companion object { const val ACTION_OPEN_CURRENT_VIDEO = "com.videonic.lite.action.OPEN_CURRENT_VIDEO" }
     var notificationOpenRequest by mutableIntStateOf(0)
         private set
+    var sortResetSignal by mutableIntStateOf(0)
+        private set
     private var future: ListenableFuture<MediaController>? = null
     private val controller = mutableStateOf<MediaController?>(null)
     private val pipActive = mutableStateOf(false)
+    private lateinit var adMobConsentManager: AdMobConsentManager
     // Updated by Compose to avoid automatically entering PiP for file pickers or settings screens.
     var playerScreenVisible = false
+    override fun onStart() {
+        super.onStart()
+        adMobConsentManager.onAppForegrounded()
+        val prefs=getSharedPreferences("videonic",MODE_PRIVATE)
+        val now=System.currentTimeMillis()
+        val lastActive=prefs.getLong("app_last_active_at",0L)
+        if(lastActive>0L && now-lastActive>=60L*60L*1000L) {
+            prefs.edit().putString("video_sort","Newest")
+                .putString("folder_video_sort","Newest")
+                .putString("folder_sort_field","Name")
+                .putBoolean("folder_sort_descending",false).apply()
+            sortResetSignal++
+        }
+        prefs.edit().putLong("app_last_active_at",now).apply()
+    }
+    override fun onResume() {
+        super.onResume()
+        adMobConsentManager.onActivityResumed()
+    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        adMobConsentManager = AdMobConsentManager(this)
         if (intent?.action == ACTION_OPEN_CURRENT_VIDEO) notificationOpenRequest++
         val token = SessionToken(this, ComponentName(this, VideonicPlaybackService::class.java))
         future = MediaController.Builder(this, token).buildAsync().also { f ->
             f.addListener({ runCatching { controller.value = f.get() } }, MoreExecutors.directExecutor())
         }
-        setContent { VideonicApp(controller.value, this, pipActive.value) }
+        setContent {
+            VideonicApp(
+                controller.value,
+                this,
+                pipActive.value,
+                adMobConsentManager.canRequestAds,
+                adMobConsentManager.privacyOptionsRequired
+            )
+        }
+        adMobConsentManager.requestConsent()
     }
+    fun showAdPrivacyOptions() { adMobConsentManager.showPrivacyOptions() }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -300,7 +522,7 @@ class MainActivity : ComponentActivity() {
         prefs.edit().apply {
             remove("mkv_resume_guard_id")
             remove("mkv_resume_guard_ms")
-            if(isMkv && targetMs>=1000L) {
+            if(isMkv && targetMs>0L) {
                 putLong("mkv_resume_guard_id",mediaId)
                 putLong("mkv_resume_guard_ms",targetMs)
             }
@@ -334,6 +556,8 @@ class MainActivity : ComponentActivity() {
     }
     override fun onStop() {
         saveActivePlaybackPosition()
+        getSharedPreferences("videonic",MODE_PRIVATE).edit()
+            .putLong("app_last_active_at",System.currentTimeMillis()).apply()
         super.onStop()
         // Pause on Home unless the user explicitly enabled headphone background audio.
         val enabled = getSharedPreferences("videonic", MODE_PRIVATE)
@@ -348,8 +572,15 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-private fun VideonicApp(controller: MediaController?, activity: MainActivity, inPip: Boolean) {
+private fun VideonicApp(
+    controller: MediaController?,
+    activity: MainActivity,
+    inPip: Boolean,
+    adsCanBeRequested: Boolean,
+    privacyOptionsRequired: Boolean
+) {
     val context = LocalContext.current
+    val libraryStateHolder=rememberSaveableStateHolder()
     val library = remember { LocalLibrary(context) }
     val appPrefs=remember { context.getSharedPreferences("videonic", Context.MODE_PRIVATE) }
     // Android displays the sole native splash; Compose opens directly to real content.
@@ -373,7 +604,12 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     var importingPlaylist by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<LocalVideo?>(null) }
     var renameText by remember { mutableStateOf("") }
-    var renameAfterConsent by remember { mutableStateOf<Pair<LocalVideo,String>?>(null) }
+    var pendingDocumentRename by remember { mutableStateOf<VideoFileMutation.Rename?>(null) }
+    var pendingVideoMutation by remember { mutableStateOf<VideoFileMutation?>(null) }
+    var consentRetryMutation by remember { mutableStateOf<VideoFileMutation?>(null) }
+    var retryVideoMutation by remember { mutableIntStateOf(0) }
+    val mutationScope=rememberCoroutineScope()
+    var mutationBusy by remember { mutableStateOf(false) }
     var bulkPlaylist by remember { mutableStateOf(false) }
     // All-or-none overrides for bulk memberships. Unmodified, partially selected
     // playlists remain untouched, preserving each video's original membership.
@@ -381,7 +617,9 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     var bulkPlaylistCreateReturn by remember { mutableStateOf(false) }
     var feedbackType by remember { mutableStateOf("Bug report") }
     var feedbackMessage by remember { mutableStateOf("") }
-    var grid by remember { mutableStateOf(library.grid()) }
+    var grid by remember { mutableStateOf(appPrefs.getBoolean("videos_grid_view",library.grid())) }
+    var favoritesGrid by remember { mutableStateOf(appPrefs.getBoolean("favorites_grid_view",library.grid())) }
+    var playlistGrid by remember { mutableStateOf(appPrefs.getBoolean("playlists_grid_view",library.grid())) }
     // Persist Folders and Videos independently; switching tabs cannot overwrite the other layout.
     var folderGrid by remember { mutableStateOf(appPrefsForFolderGrid(context,library.grid())) }
     var librarySearchVisible by remember { mutableStateOf(false) }
@@ -393,11 +631,29 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         appPrefs.edit().putString("folder_sort_field",folderSortField)
             .putBoolean("folder_sort_descending",folderDescending).apply()
     }
+    LaunchedEffect(activity.sortResetSignal) {
+        if(activity.sortResetSignal>0) {
+            sort="Newest"
+            folderVideoSort="Newest"
+            folderSortField="Name"
+            folderDescending=false
+        }
+    }
     var themeMode by remember { mutableStateOf(appPrefs.getString("appearance_mode", "system") ?: "system") }
+    var themeColor by remember {
+        mutableStateOf(ThemeColorOptions.firstOrNull {
+            it.id==appPrefs.getString("theme_color", "red")
+        }?.id ?: "red")
+    }
+    var customThemeHex by remember {
+        mutableStateOf(appPrefs.getString("custom_theme_color", "#F97316") ?: "#F97316")
+    }
     var navigationStyle by remember { mutableStateOf(appPrefs.getString("navigation_style", "classic") ?: "classic") }
     var navigationStyleDialog by remember { mutableStateOf(false) }
     val systemDark=isSystemInDarkTheme()
     val dark=when(themeMode){"dark"->true;"light"->false;else->systemDark}
+    val selectedThemeColor=if(themeColor=="custom") customThemeColorOption(customThemeHex)
+        else ThemeColorOptions.firstOrNull { it.id==themeColor } ?: ThemeColorOptions.first()
     var resumePlayback by remember { mutableStateOf(library.resumePlayback()) }
     var autoPlayNext by remember { mutableStateOf(library.autoPlayNext()) }
     var autoRotate by remember { mutableStateOf(library.autoRotate()) }
@@ -417,16 +673,20 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         favorites.intersect(videos.map { it.id.toString() }.toSet())
     }
     var recent by remember { mutableStateOf(library.recent()) }
+    val recentVideos = remember(recent, videos) {
+        recent.mapNotNull { id -> videos.firstOrNull { it.id.toString()==id } }
+    }
     var playlistNames by remember { mutableStateOf(library.playlists()) }
     var playlistDialog by remember { mutableStateOf(false) }
-    // Resume is immediate. Offer an optional bottom action AFTER playback starts;
-    // never block video opening with an AlertDialog.
+    // Resume automatically from the saved position. Offer an optional bottom
+    // action only after playback has reached that position.
     var restartPromptVideoId by remember { mutableStateOf<String?>(null) }
     var restartPromptTargetMs by remember { mutableLongStateOf(0L) }
     var restartPromptVisible by remember { mutableStateOf(false) }
-    // Explicit Resume requests get one early, bounded verification once Media3
-    // has a timeline. This must never run for a fresh "Start over" playback.
+    // Explicit Resume requests stay paused until Media3 confirms the saved
+    // position. This must never run for a fresh "Start over" playback.
     var resumeStartRequest by remember { mutableStateOf<Pair<String,Long>?>(null) }
+    var surfaceAttachRequest by remember { mutableStateOf<Pair<String,Long>?>(null) }
     var playlistPickerName by remember { mutableStateOf<String?>(null) }
     var playlistPickerIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var newPlaylistName by remember { mutableStateOf("") }
@@ -491,6 +751,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     var decoderFallback by remember { mutableStateOf(appPrefs.getBoolean("decoder_fallback", true)) }
     var decoderBusy by remember { mutableStateOf(false) }
     var playbackError by remember { mutableStateOf<String?>(null) }
+    var resumePositionFailed by remember { mutableStateOf(false) }
     var scrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var volumeLevel by remember { mutableFloatStateOf(.5f) }
@@ -498,6 +759,11 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     var gestureLabel by remember { mutableStateOf<String?>(null) }
     var gestureTick by remember { mutableIntStateOf(0) }
     var gestureMode by remember { mutableStateOf<String?>(null) }
+    var cumulativeSeekSeconds by remember { mutableIntStateOf(0) }
+    var lastDoubleTapSide by remember { mutableIntStateOf(0) }
+    var lastDoubleTapTime by remember { mutableLongStateOf(0L) }
+    val singleTapHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    var controlsBeforeTapSequence by remember { mutableStateOf(true) }
     var fullscreenStretch by remember(playing?.id) { mutableStateOf(false) }
     LaunchedEffect(playerExpanded) {
         if (!playerExpanded) {
@@ -628,30 +894,46 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     }
     // Keep the player edge-to-edge and immersive in portrait and landscape.
     // Android can still reveal the notification shade through a deliberate system gesture.
-    DisposableEffect(playerExpanded, inPip) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val orientation = LocalConfiguration.current.orientation
+    val normalStatusBarUsesDarkIcons = MaterialTheme.colorScheme.background.luminance() > 0.5f
+    val shouldRemainInPlayerSession by rememberUpdatedState(playerExpanded && !inPip)
+    val originalCutoutMode = remember(activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+            activity.window.attributes.layoutInDisplayCutoutMode else 0
+    }
+    DisposableEffect(playerExpanded, inPip, controlsVisible, orientation, lifecycleOwner,
+        normalStatusBarUsesDarkIcons) {
         val window = activity.window
         val decor = window.decorView
         val insets = androidx.core.view.WindowCompat.getInsetsController(window, decor)
-        val immersive = playerExpanded && !inPip
-        var effectActive = immersive
-        val fullscreenFlag = android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN
-        val wasFullscreen = (window.attributes.flags and fullscreenFlag) != 0
-        val previousCutoutMode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P)
-            window.attributes.layoutInDisplayCutoutMode else 0
-
+        val playerSession = playerExpanded && !inPip
+        val hideBars = playerSession && !controlsVisible
+        var effectActive = playerSession
         val focusListener = object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
             override fun onWindowFocusChanged(hasFocus: Boolean) {
                 if (hasFocus && effectActive) {
                     decor.post {
                         if (effectActive) {
-                            insets.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                            if (hideBars) insets.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                            else insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
                         }
                     }
                 }
             }
         }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && effectActive) {
+                decor.post {
+                    if (effectActive) {
+                        if (hideBars) insets.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                        else insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+            }
+        }
 
-        if (immersive) {
+        if (playerSession) {
             androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                 val attrs = window.attributes
@@ -660,29 +942,35 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 else android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 window.attributes = attrs
             }
-            window.addFlags(fullscreenFlag)
             insets.systemBarsBehavior =
                 androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            insets.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            insets.isAppearanceLightStatusBars = false
+            if (hideBars) insets.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            else insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
             decor.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+            lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         } else {
             insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+            insets.isAppearanceLightStatusBars = normalStatusBarUsesDarkIcons
         }
 
         onDispose {
-            if (immersive) {
+            if (playerSession) {
                 effectActive = false
+                lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
                 if (decor.viewTreeObserver.isAlive) {
                     decor.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
                 }
-                if (wasFullscreen) window.addFlags(fullscreenFlag) else window.clearFlags(fullscreenFlag)
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    val attrs = window.attributes
-                    attrs.layoutInDisplayCutoutMode = previousCutoutMode
-                    window.attributes = attrs
+                if (!shouldRemainInPlayerSession) {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                        val attrs = window.attributes
+                        attrs.layoutInDisplayCutoutMode = originalCutoutMode
+                        window.attributes = attrs
+                    }
+                    androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
+                    insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    insets.isAppearanceLightStatusBars = normalStatusBarUsesDarkIcons
                 }
-                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, true)
-                insets.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
             }
         }
     }
@@ -699,8 +987,8 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         gestureLabel="Volume ${(volumeLevel*maxVolume).toInt()}";gestureMode="Volume";gestureTick++
     }
     fun setBrightness(value: Float) {
-        brightnessLevel=value.coerceIn(.02f,1f)
-        activity.window.attributes=activity.window.attributes.apply { screenBrightness=brightnessLevel }
+        brightnessLevel=value.coerceIn(0f,1f)
+        activity.window.attributes=activity.window.attributes.apply { screenBrightness=if(brightnessLevel<=0.01f) 0.01f else brightnessLevel }
         gestureLabel="Brightness ${(brightnessLevel*100).toInt()}%";gestureMode="Brightness";gestureTick++
     }
     // Send actual decoder preference to the player-owning service. On success Media3
@@ -822,7 +1110,9 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
             }
             seekRequestEpoch++
             android.util.Log.i("VideonicTimeline", "native seekTo=$safeTarget state=${mediaController.playbackState}")
+            val wasPlaying=mediaController.playWhenReady
             mediaController.seekTo(safeTarget)
+            if(wasPlaying) mediaController.play()
             position=safeTarget
             controlTick++
             return
@@ -866,8 +1156,8 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
             seekRecoveryBusy=false
             val success=runCatching {request.get().resultCode==SessionResult.RESULT_SUCCESS}.getOrDefault(false)
             if(success && playing?.id?.toString()==mediaId) {
-                playerSurfaceEpoch++
                 aspectIndex=0
+                playerSurfaceEpoch++
                 // If the user pressed seek repeatedly while the index was being
                 // built, only apply the most recent target after the new session is READY.
                 val latest=pendingSeekTarget
@@ -907,57 +1197,136 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         }
         queuedStartupSeek=null
     }
-    // Resume must be checked after the MKV seek map has become available.
-    // Some files have no cues or a broken index: requesting an initial position
-    // alone can silently reset to 00:00. Use the existing service's MKV index
-    // recovery ONCE at startup, then leave playback alone if recovery fails.
-    // Saved history remains protected in that case, even across onStop.
+    // Keep resumed playback paused until the requested position is confirmed.
+    // This prevents a broken MKV cue table from briefly exposing 00:00 before
+    // the indexed-seek recovery has a chance to run.
     LaunchedEffect(controller,resumeStartRequest,playerOpenEpoch) {
         val request=resumeStartRequest ?: return@LaunchedEffect
         val openEpoch=playerOpenEpoch
-        repeat(100) {
-            val player=controller ?: return@LaunchedEffect
+        val player=controller ?: return@LaunchedEffect
+        suspend fun waitForPosition(timeoutMs:Long):Boolean {
+            val deadline=android.os.SystemClock.elapsedRealtime()+timeoutMs
+            while(android.os.SystemClock.elapsedRealtime()<deadline) {
+                if(playerOpenEpoch!=openEpoch ||
+                    playing?.id?.toString()!=request.first ||
+                    player.currentMediaItem?.mediaId!=request.first) return false
+                val actual=player.currentPosition
+                if(player.playbackState==Player.STATE_READY &&
+                    kotlin.math.abs(actual-request.second)<=1500L &&
+                    !seekRecoveryBusy) return true
+                delay(100L)
+            }
+            return false
+        }
+        val readyDeadline=android.os.SystemClock.elapsedRealtime()+10_000L
+        var ready=false
+        while(!ready && android.os.SystemClock.elapsedRealtime()<readyDeadline) {
             if(playerOpenEpoch!=openEpoch ||
                 playing?.id?.toString()!=request.first) return@LaunchedEffect
             if(player.currentMediaItem?.mediaId==request.first &&
-                player.playbackState==Player.STATE_READY) {
-                val mkv=playing?.title?.endsWith(".mkv",ignoreCase=true)==true ||
-                    player.currentMediaItem?.localConfiguration?.uri
-                        ?.lastPathSegment?.endsWith(".mkv",ignoreCase=true)==true
-                if(player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
-                    if(player.currentPosition+2500L<request.second)
-                        player.seekTo(request.second)
-                    // Even seekable-looking MKVs can jump back to zero if their
-                    // cue table is invalid. Check once, early, before giving up.
-                    if(mkv && request.second>=10000L) {
-                        for(i in 0 until 18) {
-                            delay(150L)
-                            if(playerOpenEpoch!=openEpoch ||
-                                player.currentMediaItem?.mediaId!=request.first)
-                                return@LaunchedEffect
-                            if(player.playbackState==Player.STATE_READY &&
-                                player.currentPosition>=request.second-5000L) break
-                        }
-                        if(player.playbackState==Player.STATE_READY &&
-                            player.currentPosition<5000L &&
-                            player.currentPosition+5000L<request.second) {
-                            android.util.Log.i("VideonicTimeline",
-                                "MKV resumed near zero; requesting index recovery at ${request.second}ms")
-                            requestSeek(request.second,resumeAttempt=true,forceRecovery=true)
-                        }
-                    }
-                } else if(mkv) {
-                    android.util.Log.i("VideonicTimeline",
-                        "Unseekable MKV startup; requesting index recovery at ${request.second}ms")
-                    requestSeek(request.second,resumeAttempt=true,forceRecovery=true)
-                }
-                resumeStartRequest=null
-                return@LaunchedEffect
-            }
-            delay(100L)
+                player.playbackState==Player.STATE_READY) ready=true
+            if(!ready) delay(100L)
         }
-        // No ready timeline within 10s: do not seek unexpectedly during playback.
-        resumeStartRequest=null
+        if(!ready || playerOpenEpoch!=openEpoch ||
+            player.currentMediaItem?.mediaId!=request.first) {
+            resumePositionFailed=true
+            playbackError="The video did not become ready at its saved position. Try opening it again."
+            controlsVisible=true
+            controlTick++
+            resumeStartRequest=null
+            return@LaunchedEffect
+        }
+
+        player.pause()
+        val mkv=playing?.title?.endsWith(".mkv",ignoreCase=true)==true ||
+            player.currentMediaItem?.localConfiguration?.uri
+                ?.lastPathSegment?.endsWith(".mkv",ignoreCase=true)==true
+        val alreadyAtTarget=kotlin.math.abs(player.currentPosition-request.second)<=1500L
+        val nativeSeekAvailable=player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+        if(mkv) {
+            if(!alreadyAtTarget) requestSeek(request.second,resumeAttempt=true)
+        } else if(player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM) &&
+            !alreadyAtTarget) {
+            player.seekTo(request.second)
+        }
+
+        var reached=waitForPosition(if(mkv && !nativeSeekAvailable && !alreadyAtTarget) 8000L else 2500L)
+        if(!reached && mkv && nativeSeekAvailable && playerOpenEpoch==openEpoch &&
+            player.currentMediaItem?.mediaId==request.first) {
+            android.util.Log.i("VideonicTimeline",
+                "Native MKV resume seek failed; preparing index at ${request.second}ms")
+            requestSeek(request.second,resumeAttempt=true,forceRecovery=true)
+            reached=waitForPosition(8000L)
+        }
+        if(!reached && playerOpenEpoch==openEpoch &&
+            player.currentMediaItem?.mediaId==request.first &&
+            player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+            player.seekTo(request.second)
+            reached=waitForPosition(2500L)
+        }
+        if(playerOpenEpoch!=openEpoch ||
+            player.currentMediaItem?.mediaId!=request.first) return@LaunchedEffect
+
+        if(reached) {
+            player.play()
+            val playbackDeadline=android.os.SystemClock.elapsedRealtime()+2500L
+            var startedAtTarget=false
+            while(android.os.SystemClock.elapsedRealtime()<playbackDeadline) {
+                if(playerOpenEpoch!=openEpoch ||
+                    player.currentMediaItem?.mediaId!=request.first) return@LaunchedEffect
+                if(player.isPlaying && player.currentPosition+1500L>=request.second) {
+                    delay(250L)
+                    startedAtTarget=playerOpenEpoch==openEpoch &&
+                        player.currentMediaItem?.mediaId==request.first &&
+                        player.isPlaying &&
+                        kotlin.math.abs(player.currentPosition-request.second)<=1500L
+                    break
+                }
+                delay(50L)
+            }
+            if(startedAtTarget) {
+                resumeStartRequest=null
+            } else {
+                resumePositionFailed=true
+                playbackError="Playback could not start at the saved position. It was kept hidden to avoid showing the beginning."
+                controlsVisible=true
+                controlTick++
+                resumeStartRequest=null
+            }
+        } else {
+            resumePositionFailed=true
+            playbackError="Couldn't seek this video to its saved position. Playback was kept paused to avoid starting from the beginning."
+            controlsVisible=true
+            controlTick++
+            resumeStartRequest=null
+        }
+    }
+    LaunchedEffect(controller,surfaceAttachRequest,playerOpenEpoch) {
+        val request=surfaceAttachRequest ?: return@LaunchedEffect
+        val openEpoch=playerOpenEpoch
+        val player=controller ?: return@LaunchedEffect
+        val deadline=android.os.SystemClock.elapsedRealtime()+1500L
+        while(android.os.SystemClock.elapsedRealtime()<deadline) {
+            if(playerOpenEpoch!=openEpoch ||
+                player.currentMediaItem?.mediaId!=request.first) return@LaunchedEffect
+            if(player.isPlaying && player.currentPosition+1500L>=request.second) {
+                delay(250L)
+                if(playerOpenEpoch==openEpoch &&
+                    player.currentMediaItem?.mediaId==request.first &&
+                    player.isPlaying &&
+                    player.currentPosition+1500L>=request.second) {
+                    surfaceAttachRequest=null
+                    return@LaunchedEffect
+                }
+            }
+            delay(50L)
+        }
+        if(playerOpenEpoch==openEpoch &&
+            player.currentMediaItem?.mediaId==request.first) {
+            surfaceAttachRequest=null
+            if(player.currentPosition+1500L<request.second)
+                resumeStartRequest=request
+        }
     }
     val permission = if(Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
     var permitted by remember { mutableStateOf(ContextCompat.checkSelfPermission(context,permission) == PackageManager.PERMISSION_GRANTED) }
@@ -967,22 +1336,184 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     val pullRefreshPending=remember { mutableIntStateOf(0) }
     var pullRefreshing by remember { mutableStateOf(false) }
     var pullDistancePx by remember { mutableFloatStateOf(0f) }
-    val renameLauncher=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        val operation=renameAfterConsent
-        renameAfterConsent=null
-        if(result.resultCode==Activity.RESULT_OK && operation!=null) {
-            val values=ContentValues().apply {put(MediaStore.Video.Media.DISPLAY_NAME,operation.second)}
-            runCatching {context.contentResolver.update(operation.first.uri,values,null,null)}
-                .onSuccess { if(it>0)refreshPending.value++ else notice="Android did not rename this video" }
-                .onFailure {notice="Rename failed: ${it.localizedMessage}"}
+    val mutationConsentLauncher=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        if(result.resultCode==Activity.RESULT_OK && pendingVideoMutation!=null) {
+            pendingVideoMutation=consentRetryMutation ?: pendingVideoMutation
+            consentRetryMutation=null
+            retryVideoMutation++
+        } else {
+            (consentRetryMutation as? VideoFileMutation.Trash)?.videos?.forEach {
+                LegacyRecycleBin(context).discard(it.id)
+            }
+            pendingVideoMutation=null
+            consentRetryMutation=null
         }
     }
-    val trashLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            selectedIds=emptySet()
-            pendingTrash=emptyList()
-            refreshPending.value++
-        } else pendingTrash=emptyList()
+    val manageMediaPermissionLauncher=rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()) {
+        if(pendingVideoMutation!=null) retryVideoMutation++
+    }
+    val documentRenameLauncher=rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()) { result ->
+        val rename=pendingDocumentRename
+        pendingDocumentRename=null
+        val pickedUri=result.data?.data
+        if(result.resultCode==Activity.RESULT_OK && rename!=null && pickedUri!=null) {
+            mutationScope.launch {
+                val renamed=withContext(Dispatchers.IO) { runCatching {
+                    val cursor=context.contentResolver.query(pickedUri,
+                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,
+                            android.provider.OpenableColumns.SIZE),null,null,null)
+                        ?: throw IOException("Unable to read the selected video")
+                    val (name,size)=cursor.use {
+                        if(!it.moveToFirst()) throw IOException("Unable to read the selected video")
+                        it.getString(0) to if(it.isNull(1)) -1L else it.getLong(1)
+                    }
+                    if(name!=rename.video.title ||
+                        (size>=0L && size!=rename.video.size))
+                        throw IOException("Select the original video to rename it")
+                    DocumentsContract.renameDocument(context.contentResolver,pickedUri,rename.filename)
+                        ?: throw IOException("The selected folder does not support renaming this video")
+                } }
+                renamed.onSuccess {
+                    notice="Video renamed"
+                    refreshPending.intValue++
+                }.onFailure {
+                    notice="Rename failed: ${it.localizedMessage ?: "unable to rename video"}"
+                }
+            }
+        }
+    }
+    val legacyWritePermissionLauncher=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if(granted && pendingVideoMutation!=null) retryVideoMutation++
+        else {
+            pendingVideoMutation=null
+            notice="Storage permission is required to change this video on this Android version"
+        }
+    }
+    LaunchedEffect(pendingVideoMutation,retryVideoMutation) {
+        val operation=pendingVideoMutation ?: return@LaunchedEffect
+        if(mutationBusy) return@LaunchedEffect
+        mutationBusy=true
+        val usesSafPermission=when(operation) {
+            is VideoFileMutation.Rename -> DocumentsContract.isDocumentUri(context,operation.video.uri)
+            is VideoFileMutation.Delete -> operation.videos.all { DocumentsContract.isDocumentUri(context,it.uri) }
+            is VideoFileMutation.Trash -> operation.videos.all { DocumentsContract.isDocumentUri(context,it.uri) }
+        }
+        if(Build.VERSION.SDK_INT>=31 && !usesSafPermission && !MediaStore.canManageMedia(context)) {
+            val prefs=context.getSharedPreferences("videonic",Context.MODE_PRIVATE)
+            if(!prefs.getBoolean("manage_media_access_requested",false)) {
+                prefs.edit().putBoolean("manage_media_access_requested",true).apply()
+                mutationBusy=false
+                runCatching {
+                    manageMediaPermissionLauncher.launch(Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA,
+                        Uri.parse("package:${context.packageName}")))
+                }.onFailure { retryVideoMutation++ }
+                return@LaunchedEffect
+            }
+        }
+        if(Build.VERSION.SDK_INT<=28 && !usesSafPermission && ContextCompat.checkSelfPermission(
+                context,Manifest.permission.WRITE_EXTERNAL_STORAGE)!=PackageManager.PERMISSION_GRANTED) {
+            mutationBusy=false
+            legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return@LaunchedEffect
+        }
+        when(val result=withContext(Dispatchers.IO) { executeVideoMutation(context,operation) }) {
+            is VideoMutationResult.Changed -> {
+                if(operation is VideoFileMutation.Delete || operation is VideoFileMutation.Trash)
+                    selectedIds=selectedIds-result.changedIds
+                pendingVideoMutation=null
+                refreshPending.intValue++
+                mutationBusy=false
+            }
+            is VideoMutationResult.DocumentPickerRequired -> {
+                mutationBusy=false
+                pendingVideoMutation=null
+                pendingDocumentRename=result.rename
+                runCatching {
+                    documentRenameLauncher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type="video/*"
+                        putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                            DocumentsContract.buildDocumentUri(
+                                "com.android.providers.media.documents",
+                                "video:${result.rename.video.id}"))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    })
+                }.onFailure {
+                    pendingDocumentRename=null
+                    notice="Couldn't open video picker: ${it.localizedMessage ?: "unsupported location"}"
+                }
+            }
+            is VideoMutationResult.ConsentRequired -> {
+                mutationBusy=false
+                if(result.changedIds.isNotEmpty()) {
+                    selectedIds=selectedIds-result.changedIds
+                    refreshPending.intValue++
+                }
+                if(Build.VERSION.SDK_INT>=30) {
+                    runCatching {
+                        val uris=when(val remaining=result.remaining) {
+                            is VideoFileMutation.Rename -> listOf(remaining.video.uri)
+                            is VideoFileMutation.Delete -> remaining.videos.map { it.uri }
+                            is VideoFileMutation.Trash -> remaining.videos.map { it.uri }
+                        }
+                        val request=when(result.remaining) {
+                            is VideoFileMutation.Rename -> MediaStore.createWriteRequest(context.contentResolver,uris)
+                            is VideoFileMutation.Delete -> MediaStore.createDeleteRequest(context.contentResolver,uris)
+                            is VideoFileMutation.Trash -> MediaStore.createDeleteRequest(
+                                context.contentResolver,uris)
+                        }
+                        mutationConsentLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
+                        consentRetryMutation=result.remaining
+                    }.onFailure {
+                        (result.remaining as? VideoFileMutation.Trash)?.videos?.forEach {
+                            LegacyRecycleBin(context).discard(it.id)
+                        }
+                        pendingVideoMutation=null
+                        consentRetryMutation=null
+                        notice="Couldn't request Android permission: ${it.localizedMessage ?: "unsupported video location"}"
+                    }
+                } else {
+                    pendingVideoMutation=null
+                    notice="Android did not authorize changing this video"
+                }
+            }
+            is VideoMutationResult.Recoverable -> {
+                mutationBusy=false
+                if(result.changedIds.isNotEmpty()) {
+                    selectedIds=selectedIds-result.changedIds
+                    refreshPending.intValue++
+                }
+                runCatching {
+                    mutationConsentLauncher.launch(IntentSenderRequest.Builder(result.sender).build())
+                    consentRetryMutation=result.remaining
+                }.onFailure {
+                    (result.remaining as? VideoFileMutation.Trash)?.videos?.forEach {
+                        LegacyRecycleBin(context).discard(it.id)
+                    }
+                    pendingVideoMutation=null
+                    consentRetryMutation=null
+                    notice="Couldn't open Android's permission request: ${it.localizedMessage}"
+                }
+            }
+            is VideoMutationResult.Failed -> {
+                mutationBusy=false
+                pendingVideoMutation=null
+                if(result.changedIds.isNotEmpty()) {
+                    selectedIds=selectedIds-result.changedIds
+                    refreshPending.intValue++
+                }
+                val action=when(operation) {
+                    is VideoFileMutation.Rename -> "Rename"
+                    is VideoFileMutation.Delete -> "Delete"
+                    is VideoFileMutation.Trash -> "Move to Recycle Bin"
+                }
+                notice="$action failed: ${result.error.localizedMessage ?: "I/O error"}"
+            }
+        }
     }
     val deleteLauncher=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if(result.resultCode==Activity.RESULT_OK){
@@ -1161,7 +1692,6 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     }
     LaunchedEffect(tab,folder,subpage,playerExpanded) { pullDistancePx=0f }
     // Reconnect the player surface to the EXISTING Media3 session. Never start a second player.
-    // Private file:// playback remains behind the Private Folder unlock if activity was recreated.
     LaunchedEffect(controller, videos, activity.notificationOpenRequest) {
         if(activity.notificationOpenRequest <= 0) return@LaunchedEffect
         val item=controller?.currentMediaItem ?: return@LaunchedEffect
@@ -1174,21 +1704,27 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     controller.duration.coerceAtLeast(0L),0L,"Media",System.currentTimeMillis())
             }
         if(liveVideo!=null) {
+            surfaceAttachRequest=item.mediaId to controller.currentPosition.coerceAtLeast(0L)
             aspectIndex=0; scrubbing=false; playerSurfaceEpoch++
             playing=liveVideo;playerExpanded=true;controlsVisible=true;lockPlayer=false;controlTick++
             activity.finishNotificationOpen()
-        } else if(!loading && uri?.scheme=="file") {
-            // Do not bypass the PIN for private files after the Activity was recreated.
-            tab="Me";subpage="Private Folder";activity.finishNotificationOpen()
+        } else if(!loading) {
+            activity.finishNotificationOpen()
         }
     }
     fun startVideo(video: LocalVideo, startAt:Long) {
+        if(controller==null) {
+            notice="Player is connecting. Please try again."
+            return
+        }
         cancelOldSeekRecovery()
         playerOpenEpoch++
+        surfaceAttachRequest=null
         lastSeekRecoveryStartedAt=0L
         queuedStartupSeek=null
         pendingSeekTarget=null
-        resumeStartRequest=if(startAt>=1000L) (video.id.toString() to startAt) else null
+        val isMkv=video.title.endsWith(".mkv",ignoreCase=true)
+        resumeStartRequest=if(startAt>0L) (video.id.toString() to startAt) else null
         restartPromptVideoId=if(startAt>=1000L) video.id.toString() else null
         restartPromptTargetMs=startAt.coerceAtLeast(0L)
         restartPromptVisible=false
@@ -1204,13 +1740,15 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         scrubFraction=0f
         speedLockedAt=null;holdSpeedActive=false
         playing=video; playerExpanded=true; controlsVisible=true; lockPlayer=false; controlTick++
-        playbackError=null;decoderPicker=false;decoderInfo=false;trackDialog=null;speedDialog=false
-        library.visited(video.id); recent=library.recent()
-        val queue=if(autoPlayNext && video.folder != "Private") videos.ifEmpty { listOf(video) } else listOf(video)
+        playbackError=null;resumePositionFailed=false;decoderPicker=false;decoderInfo=false;trackDialog=null;speedDialog=false
+        library.visited(video.id)
+        recent=library.recent()
+        val queue=if(autoPlayNext) videos.ifEmpty { listOf(video) } else listOf(video)
         val start=queue.indexOfFirst{it.id==video.id}.coerceAtLeast(0)
         android.util.Log.i("VideonicTimeline", "start videoId=${video.id} positionMs=$startAt")
-        controller?.setMediaItems(queue.map{MediaItem.Builder().setUri(it.uri)
-            .setMediaId(it.id.toString()).build()},start,
+        if(startAt>0L) controller?.pause()
+        controller?.setMediaItems(queue.map{item->MediaItem.Builder().setUri(item.uri)
+            .setMediaId(item.id.toString()).build()},start,
             // TIME_UNSET uses the file's natural default start. Forcing an
             // explicit 0ms seek before the first MKV timeline exists can cause
             // an apparent jump when its first timestamps/keyframes are later.
@@ -1220,7 +1758,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         controller?.prepare()
         applyUnifiedSpeed(defaultSpeed)
         if(keepScreenOn) activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        controller?.play()
+        if(startAt<=0L) controller?.play()
         if(video.title.endsWith(".mkv", ignoreCase=true)) {
             // Wait until the first frames actually play before reading a large
             // local MKV to prepare a seek index. This scan must never trigger a seek.
@@ -1241,6 +1779,8 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         // Opening the already-running video must reattach the surface instead
         // of replacing its MediaItems (which always resets the queue/position).
         if(playing?.id==video.id && controller?.currentMediaItem?.mediaId==video.id.toString()) {
+            surfaceAttachRequest=video.id.toString() to
+                (controller?.currentPosition?.coerceAtLeast(0L) ?: 0L)
             cancelOldSeekRecovery()
             aspectIndex=0; scrubbing=false; playerSurfaceEpoch++
             playerExpanded=true; controlsVisible=true;lockPlayer=false;controlTick++
@@ -1276,7 +1816,6 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 library.savePosition(current.id,livePosition)
         }
         controller?.stop(); controller?.clearMediaItems()
-        if(playing?.folder == "Private") PrivateVault(context).cleanPlaybackCache()
         speedLockedAt=null;holdSpeedActive=false
         playing=null; playerExpanded=false; speedDialog=false; lockPlayer=false
         aspectIndex=0; scrubbing=false
@@ -1304,6 +1843,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 }
                 override fun onPlayerError(error:PlaybackException) {
                     if(!decoderBusy) {
+                        resumePositionFailed=false
                         playbackError="${error.errorCodeName}: ${error.localizedMessage ?: "This file could not be decoded on this device."}"
                         controlsVisible=true;controlTick++
                     }
@@ -1405,13 +1945,23 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
     }
 
     val scheme=if(dark) darkColorScheme(
-        primary=Color(0xFF89B2FF),onPrimary=Color(0xFF071225),
-        background=Color(0xFF0E1422),onBackground=Color(0xFFF5F7FF),
-        surface=Color(0xFF1B273B),onSurface=Color(0xFFF5F7FF),
-        surfaceVariant=Color(0xFF28364C),onSurfaceVariant=Color(0xFFAFBED4),
-        outline=Color(0xFF677993),error=Color(0xFFFF8B89)
+        primary=selectedThemeColor.darkPrimary,onPrimary=Color.White,
+        primaryContainer=selectedThemeColor.darkPrimary.copy(alpha=.22f),onPrimaryContainer=Color.White,
+        secondary=selectedThemeColor.darkSecondary,onSecondary=Color(0xFF202526),
+        secondaryContainer=selectedThemeColor.darkSecondary.copy(alpha=.22f),onSecondaryContainer=Color(0xFFE1E6E5),
+        background=Color(0xFF111213),onBackground=Color(0xFFF2F2EF),
+        surface=Color(0xFF1A1C1D),onSurface=Color(0xFFF2F2EF),
+        surfaceVariant=Color(0xFF292B2D),onSurfaceVariant=Color(0xFFBEC0C2),
+        outline=Color(0xFF777A7C),outlineVariant=Color(0xFF444749),
+        error=Color(0xFFFFB4AB)
     ) else lightColorScheme(
-        primary=Accent,background=Color.White,onBackground=Color(0xFF0F172A),
+        primary=selectedThemeColor.primary,onPrimary=Color.White,
+        primaryContainer=selectedThemeColor.primary.copy(alpha=.12f),
+        onPrimaryContainer=selectedThemeColor.primary,
+        secondary=selectedThemeColor.secondary,
+        secondaryContainer=selectedThemeColor.secondary.copy(alpha=.12f),
+        onSecondaryContainer=selectedThemeColor.secondary,
+        background=Color.White,onBackground=Color(0xFF0F172A),
         surface=Color.White,onSurface=Color(0xFF0F172A),
         surfaceVariant=Color(0xFFF0F3F8),onSurfaceVariant=Color(0xFF64748B)
     )
@@ -1431,11 +1981,21 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     // This independent frame keeps a stale TextureView matrix from
                     // stretching the picture to the full portrait window.
                     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment=Alignment.Center) {
-                        val videoFrame = Modifier.fillMaxSize()
+                        val videoSize = controller.videoSize
+                        val videoRatio = if (videoSize.width > 0 && videoSize.height > 0) {
+                            videoSize.width.toFloat() / videoSize.height.toFloat()
+                        } else 16f / 9f
+
+                        val videoFrame = if (!landscape && aspectIndex == 0) {
+                            Modifier.fillMaxWidth().aspectRatio(videoRatio)
+                        } else {
+                            Modifier.fillMaxSize()
+                        }
                         AndroidView(
                             factory={ ctx -> (android.view.LayoutInflater.from(ctx)
                                 .inflate(R.layout.videonic_player_texture,null) as PlayerView).apply {
                                 useController=false
+                                setKeepContentOnPlayerReset(true)
                                 resizeMode=AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 layoutParams=ViewGroup.LayoutParams(-1,-1)
                                 player=controller
@@ -1480,12 +2040,20 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         )
                     }
                 }
+                if(resumeStartRequest?.first==item.id.toString() ||
+                    surfaceAttachRequest?.first==item.id.toString() ||
+                    (resumePositionFailed && playing?.id==item.id)) {
+                    Box(
+                        Modifier.fillMaxSize().background(Color.Black),
+                        contentAlignment=Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color=Color.White.copy(alpha=.82f))
+                    }
+                }
                 if(!inPip) {
                     Box(Modifier.fillMaxSize()
-                        .pointerInput(lockPlayer,doubleTapEnabled,gestureLevelsEnabled,seekSeconds,controller) {
+                        .pointerInput(lockPlayer,doubleTapEnabled,gestureLevelsEnabled,seekSeconds,controller,speedLockedAt) {
                             if(lockPlayer) {
-                                // Consume taps while locked: reveal only the unlock icon.
-                                // Every tap restarts the independent three-second timer.
                                 detectTapGestures(onTap={
                                     lockIconVisible=true
                                     lockIconTick++
@@ -1516,38 +2084,42 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                     val speedSteps=listOf(.5f,1f,1.5f,2f,2.5f,3f,4f)
                                     var chosenSpeed=longPressBoost
                                     var finished=false
-                                    val slop=viewConfiguration.touchSlop
-                                    // Main-thread callback fires even when the finger remains
-                                    // completely still. Avoid suspend timeouts in Compose's
-                                    // restricted AwaitPointerEventScope.
+                                    val dragThreshold=20.dp.toPx()
                                     val holdHandler=android.os.Handler(android.os.Looper.getMainLooper())
                                     val startHold=Runnable {
-                                        if(speedLockedAt==null && !finished && !boosting && direction==0 && abs(dx)<slop && abs(dy)<slop) {
-                                            boosting=true
-                                            holdSpeedActive=true
-                                            chosenSpeed=longPressBoost
-                                            holdSpeedSelected=chosenSpeed
-                                            applyUnifiedSpeed(chosenSpeed)
+                                        if(!finished && !boosting && direction==0 && abs(dx)<dragThreshold && abs(dy)<dragThreshold) {
                                             gestureLabel=null;gestureMode=null
-                                            controlsVisible=false;controlTick++
+                                            val lockedSpeed=speedLockedAt
+                                            if(lockedSpeed!=null) {
+                                                applyUnifiedSpeed(lockedSpeed)
+                                                speedLockChipVisible=false
+                                                speedDialog=true
+                                                controlsVisible=true
+                                                controlTick++
+                                            } else {
+                                                boosting=true
+                                                holdSpeedActive=true
+                                                chosenSpeed=longPressBoost
+                                                holdSpeedSelected=chosenSpeed
+                                                applyUnifiedSpeed(chosenSpeed)
+                                                controlsVisible=false;controlTick++
+                                            }
                                         }
                                     }
                                     holdHandler.postDelayed(startHold,340L)
                                     try {
-                                                                                while(!finished) {
+                                        while(!finished) {
                                             val event=awaitPointerEvent()
                                             val pressedPointers=event.changes.filter { it.pressed }
 
-                                            // Two fingers continuously zoom and pan the video. This gesture never seeks,
-                                            // changes orientation, or triggers a tap. There is no fixed maximum zoom.
                                             if(pressedPointers.size >= 2) {
                                                 holdHandler.removeCallbacks(startHold)
                                                 val firstId=pressedPointers[0].id
                                                 val secondId=pressedPointers[1].id
                                                 var previousDistance:Float = run {
-                                                    val dx=pressedPointers[0].position.x-pressedPointers[1].position.x
-                                                    val dy=pressedPointers[0].position.y-pressedPointers[1].position.y
-                                                    kotlin.math.sqrt((dx*dx+dy*dy).toDouble()).toFloat()
+                                                    val pdx=pressedPointers[0].position.x-pressedPointers[1].position.x
+                                                    val pdy=pressedPointers[0].position.y-pressedPointers[1].position.y
+                                                    kotlin.math.sqrt((pdx*pdx+pdy*pdy).toDouble()).toFloat()
                                                 }
                                                 var previousCenterX=(pressedPointers[0].position.x+pressedPointers[1].position.x)/2f
                                                 var previousCenterY=(pressedPointers[0].position.y+pressedPointers[1].position.y)/2f
@@ -1563,9 +2135,9 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                         pinchEvent.changes.forEach { it.consume() }
                                                         pinchActive=false
                                                     } else {
-                                                        val dx=first.position.x-second.position.x
-                                                        val dy=first.position.y-second.position.y
-                                                        val currentDistance=kotlin.math.sqrt((dx*dx+dy*dy).toDouble()).toFloat()
+                                                        val pdx=first.position.x-second.position.x
+                                                        val pdy=first.position.y-second.position.y
+                                                        val currentDistance=kotlin.math.sqrt((pdx*pdx+pdy*pdy).toDouble()).toFloat()
                                                         val currentCenterX=(first.position.x+second.position.x)/2f
                                                         val currentCenterY=(first.position.y+second.position.y)/2f
 
@@ -1596,7 +2168,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                 continue
                                             }
 
-                                            val change=event.changes.firstOrNull {it.id==down.id}
+                                            val change=event.changes.firstOrNull { it.id==down.id }
                                             if(change==null) { finished=true;continue }
                                             if(!change.pressed) {
                                                 when {
@@ -1606,30 +2178,60 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                     direction==2 || direction==3 -> Unit
                                                     boosting -> Unit
                                                     else -> {
+                                                        val tapNow=down.uptimeMillis
                                                         val isCenter=startX in (size.width*.33f)..(size.width*.67f)
-                                                        val doubleTap=down.uptimeMillis-lastTapAt in 1L..320L &&
-                                                            abs(startX-lastTapX)<80.dp.toPx() && (isCenter || doubleTapEnabled)
-                                                        if(doubleTap) {
+                                                        val side=if(startX>size.width/2f) 1 else -1
+                                                        val isRapidTap=(tapNow-lastDoubleTapTime)<750L && side==lastDoubleTapSide
+                                                        val isDoubleTap=(tapNow-lastTapAt) in 1L..360L && abs(startX-lastTapX)<95.dp.toPx() && (isCenter || doubleTapEnabled)
+
+                                                        if(isRapidTap || isDoubleTap) {
+                                                            singleTapHandler.removeCallbacksAndMessages(null)
                                                             val player=controller
                                                             if(player!=null) {
-                                                                if(isCenter) {
+                                                                if(isCenter && !isRapidTap) {
                                                                     if(player.isPlaying) player.pause() else player.play()
+                                                                    lastTapAt=0L
                                                                 } else {
-                                                                    val delta=if(startX>size.width/2f)seekSeconds*1000L else -seekSeconds*1000L
+                                                                    val currentSec=if(isRapidTap) cumulativeSeekSeconds+seekSeconds else seekSeconds
+                                                                    cumulativeSeekSeconds=currentSec
+                                                                    lastDoubleTapSide=side
+                                                                    lastDoubleTapTime=tapNow
+                                                                    val delta=side*seekSeconds*1000L
                                                                     val max=videoDurationFallback(player,duration)
                                                                     val target=(player.currentPosition+delta).coerceAtLeast(0L)
-                                                                    requestSeek(if(max>0L)target.coerceAtMost(max) else target)
-                                                                    gestureLabel=if(delta>0)"+${seekSeconds}s" else "-${seekSeconds}s"
-                                                                    gestureMode="Seek";gestureTick++
+                                                                    requestSeek(if(max>0L) target.coerceAtMost(max) else target)
+                                                                    gestureLabel=if(side>0) "+${currentSec}s" else "-${currentSec}s"
+                                                                    gestureMode="Seek"
+                                                                    gestureTick++
+                                                                    lastTapAt=tapNow
+                                                                    // Preserve exact state before tap sequence: if controls were hidden, they stay hidden!
+                                                                    controlsVisible=controlsBeforeTapSequence
+                                                                    if(controlsVisible) controlTick++
                                                                 }
                                                             }
-                                                            lastTapAt=0L
                                                         } else {
-                                                            lastTapAt=down.uptimeMillis;lastTapX=startX
-                                                            controlsVisible=!controlsVisible;controlTick++
-                                                            if(speedLockedAt!=null) {
-                                                                speedLockChipVisible=true
-                                                                speedLockChipTick++
+                                                            controlsBeforeTapSequence=controlsVisible
+                                                            lastTapAt=tapNow
+                                                            lastTapX=startX
+                                                            cumulativeSeekSeconds=0
+                                                            lastDoubleTapSide=0
+                                                            singleTapHandler.removeCallbacksAndMessages(null)
+                                                            if(doubleTapEnabled && !isCenter) {
+                                                                singleTapHandler.postDelayed({
+                                                                    controlsVisible=!controlsVisible
+                                                                    controlTick++
+                                                                    if(speedLockedAt!=null) {
+                                                                        speedLockChipVisible=true
+                                                                        speedLockChipTick++
+                                                                    }
+                                                                }, 250L)
+                                                            } else {
+                                                                controlsVisible=!controlsVisible
+                                                                controlTick++
+                                                                if(speedLockedAt!=null) {
+                                                                    speedLockChipVisible=true
+                                                                    speedLockChipTick++
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -1642,10 +2244,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                 if(boosting) {
                                                     change.consume()
                                                     if(!lockedDuringGesture) {
-                                                        // Keep a compact speed scale; horizontal movement selects a speed.
                                                         val originIndex=speedSteps.indices.minByOrNull { abs(speedSteps[it]-longPressBoost) } ?: 3
-                                                        // A short 18dp horizontal drag selects one step in either direction.
-                                                        // Independent of screen width; lock/reset semantics remain unchanged.
                                                         val movement=(dx / 18.dp.toPx()).toInt()
                                                         val newSpeed=speedSteps[(originIndex+movement).coerceIn(0,speedSteps.lastIndex)]
                                                         if(newSpeed!=chosenSpeed) {
@@ -1653,7 +2252,6 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                             holdSpeedSelected=chosenSpeed
                                                             applyUnifiedSpeed(chosenSpeed)
                                                         }
-                                                        // Lift upwards while holding to make the speed persistent.
                                                         if(dy < -56.dp.toPx()) {
                                                             lockedDuringGesture=true
                                                             applyUnifiedSpeed(chosenSpeed, keepGestureLock=true)
@@ -1661,32 +2259,39 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                         }
                                                     }
                                                 } else {
-                                                    if(direction==0 && maxOf(abs(dx),abs(dy))>slop) {
-                                                        holdHandler.removeCallbacks(startHold)
-                                                        direction=if(abs(dx)>abs(dy)*1.12f) 1
-                                                            else if(gestureLevelsEnabled && abs(dy)>abs(dx)*1.12f)
-                                                                if(startX<size.width/2f) 2 else 3
-                                                            else 0
+                                                    if(direction==0) {
+                                                        if(abs(dx)>dragThreshold && abs(dx)>abs(dy)*1.2f) {
+                                                            holdHandler.removeCallbacks(startHold)
+                                                            direction=1
+                                                        } else if(gestureLevelsEnabled && abs(dy)>dragThreshold && abs(dy)>abs(dx)*1.2f) {
+                                                            holdHandler.removeCallbacks(startHold)
+                                                            direction=if(startX<size.width/2f) 2 else 3
+                                                        }
                                                     }
                                                     if(direction!=0) {
                                                         change.consume()
                                                         when(direction) {
                                                             1 -> {
                                                                 val player=controller
-                                                                val range=player?.let {videoDurationFallback(it,duration)} ?: duration
+                                                                val range=player?.let { videoDurationFallback(it,duration) } ?: duration
                                                                 if(range>0L && player!=null) {
-                                                                    // Whole-screen drag maps to at most 30% of a video;
-                                                                    // much more controllable on both short and long clips.
-                                                                    val maximumChange=(range*.30f).toLong().coerceAtLeast(10_000L)
-                                                                    destination=(origin+(dx/size.width.coerceAtLeast(1)*maximumChange).toLong()).coerceIn(0L,range)
-                                                                    gestureLabel="Seek ${clock(destination)} / ${clock(range)}"
+                                                                    val pxPerSec=8.dp.toPx()
+                                                                    val scrubSec=(dx / pxPerSec).toLong()
+                                                                    destination=(origin+scrubSec*1000L).coerceIn(0L,range)
+                                                                    lastDoubleTapSide=if(dx<0f)-1 else 1
+                                                                    gestureLabel="${clock(destination)} / ${clock(range)}"
                                                                 } else gestureLabel=null
-                                                                gestureMode="Seek";gestureTick++
+                                                                gestureMode="SeekSwipe";gestureTick++
                                                             }
-                                                            2 -> setBrightness(brightnessLevel-delta.y/size.height.coerceAtLeast(1).toFloat()*1.4f)
-                                                            3 -> setVolume(volumeLevel-delta.y/size.height.coerceAtLeast(1).toFloat()*1.4f)
+                                                            2 -> setBrightness((brightnessLevel-delta.y/size.height*1.5f).coerceIn(0f,1f))
+                                                            3 -> setVolume((volumeLevel-delta.y/size.height*1.5f).coerceIn(0f,1f))
                                                         }
-                                                        controlsVisible=true;controlTick++
+                                                        if(direction==1) {
+                                                            controlsVisible=false
+                                                        } else {
+                                                            controlsVisible=true
+                                                            controlTick++
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1696,8 +2301,6 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                         if(boosting) {
                                             holdSpeedActive=false
                                             if(!lockedDuringGesture) {
-                                                // Temporary speed lasts only while the finger is down.
-                                                // Keep the menu label and actual playback speed in sync.
                                                 applyUnifiedSpeed(originalSpeed)
                                             }
                                             controlsVisible=controlsBeforeHold;controlTick++
@@ -1755,7 +2358,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                     }
                                 }
                                 Icon(Icons.Default.ArrowUpward,"Swipe up to lock",
-                                    tint=Color(0xFFD6E4FF),modifier=Modifier.size(11.dp))
+                                    tint=Color(0xFFFFD4D4),modifier=Modifier.size(11.dp))
                             }
                         }
                         Surface(
@@ -1799,7 +2402,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     if (gestureMode == "Brightness" || gestureMode == "Volume") {
                         val isBright = gestureMode == "Brightness"
                         val level = if(isBright) brightnessLevel else volumeLevel
-                        val tint = if(isBright) Color(0xFFFFB91D) else Color(0xFF1489F5)
+                        val tint = if(isBright) Color(0xFFFFB91D) else Accent
                         Surface(
                             modifier=Modifier.align(if(isBright) Alignment.CenterStart else Alignment.CenterEnd)
                                 .padding(horizontal=9.dp),
@@ -1820,7 +2423,41 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                 Text(if(isBright) "SUN" else "VOL",color=Color.LightGray,fontSize=8.sp)
                             }
                         }
-                    } else Surface(modifier=Modifier.align(Alignment.Center).padding(top=170.dp),shape=RoundedCornerShape(15.dp),color=Color(0xDF132438)) {
+                    } else if(gestureMode=="SeekSwipe") {
+                        Surface(
+                            modifier=Modifier.align(Alignment.Center),
+                            shape=RoundedCornerShape(50),
+                            color=Color.Black.copy(alpha=.72f)
+                        ) {
+                            Text(gestureLabel.orEmpty(),color=Color.White,
+                                fontWeight=FontWeight.Bold,fontSize=16.sp,maxLines=1,
+                                modifier=Modifier.padding(horizontal=16.dp,vertical=10.dp))
+                        }
+                    } else if (gestureMode == "Seek" && lastDoubleTapSide != 0) {
+                        Row(
+                            modifier=Modifier.align(
+                                if(lastDoubleTapSide<0) Alignment.CenterStart else Alignment.CenterEnd
+                            ).padding(horizontal=22.dp),
+                            verticalAlignment=Alignment.CenterVertically,
+                            horizontalArrangement=Arrangement.spacedBy(7.dp)
+                        ) {
+                            if(lastDoubleTapSide<0) {
+                                Icon(Icons.Default.FastRewind,null,tint=Accent,modifier=Modifier.size(22.dp))
+                                Text(gestureLabel.orEmpty(),color=Color.White,
+                                    fontWeight=FontWeight.Bold,
+                                    fontSize=19.sp,
+                                    maxLines=1,overflow=TextOverflow.Ellipsis,
+                                    modifier=Modifier.widthIn(max=130.dp))
+                            } else {
+                                Text(gestureLabel.orEmpty(),color=Color.White,
+                                    fontWeight=FontWeight.Bold,
+                                    fontSize=19.sp,
+                                    maxLines=1,overflow=TextOverflow.Ellipsis,
+                                    modifier=Modifier.widthIn(max=130.dp))
+                                Icon(Icons.Default.FastForward,null,tint=Accent,modifier=Modifier.size(22.dp))
+                            }
+                        }
+                    } else if(gestureMode!="Seek") Surface(modifier=Modifier.align(Alignment.Center).padding(top=80.dp),shape=RoundedCornerShape(50),color=Color.Black.copy(alpha=0.72f),border=BorderStroke(1.dp,Accent.copy(alpha=0.6f))) {
                         Text(gestureLabel!!,color=Color.White,modifier=Modifier.padding(horizontal=20.dp,vertical=12.dp),fontWeight=FontWeight.Bold)
                     }
                 }
@@ -1902,7 +2539,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             }
                             controlTick++
                         }
-                        Surface(shape=RoundedCornerShape(100),color=Color(0xFF2563EB),
+                        Surface(shape=RoundedCornerShape(100),color=Accent,
                             shadowElevation=9.dp,modifier=Modifier.size(if(landscape) 62.dp else 72.dp).clip(RoundedCornerShape(100))
                                 .combinedClickable(
                                     onClick={
@@ -1929,24 +2566,90 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             controller?.seekToNextMediaItem();controlTick++
                         }
                     }
-                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color.Black.copy(alpha=.64f)).navigationBarsPadding().padding(horizontal=12.dp,vertical=if(landscape) 2.dp else 8.dp)) {
+                    val playerTimeFontSize=(12f/LocalDensity.current.fontScale.coerceAtLeast(1f))
+                        .coerceAtLeast(9f).sp
+                    val playerTimeWidth=if(LocalConfiguration.current.screenWidthDp<360)54.dp else 62.dp
+                    Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .navigationBarsPadding().padding(horizontal=12.dp,vertical=if(landscape) 2.dp else 8.dp)) {
                         Row(verticalAlignment=Alignment.CenterVertically) {
-                            Text(clock(position),color=Color.White,fontSize=12.sp)
-                            Slider(
-                                value=if(scrubbing) scrubFraction else if(duration>0)(position.toFloat()/duration).coerceIn(0f,1f) else 0f,
-                                onValueChange={scrubbing=true;scrubFraction=it.coerceIn(0f,1f);controlTick++},
-                                onValueChangeFinished={
-                                    val player=controller
-                                    if(duration>0L && player!=null) {
-                                        val target=(scrubFraction*duration).toLong().coerceIn(0L,duration)
-                                        requestSeek(target)
-                                    }
-                                    scrubbing=false;controlTick++
-                                },
-                                enabled=duration>0L && !decoderBusy,
-                                modifier=Modifier.weight(1f).padding(horizontal=8.dp)
+                            Text(
+                                text=clock(position),
+                                color=Color.White,
+                                fontSize=playerTimeFontSize,
+                                fontWeight=FontWeight.SemiBold,
+                                maxLines=1,
+                                softWrap=false,
+                                overflow=TextOverflow.Clip,
+                                textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier=Modifier.width(playerTimeWidth)
                             )
-                            Text(clock(duration),color=Color.White,fontSize=12.sp)
+                            val progress=if(scrubbing) scrubFraction
+                                else if(duration>0)(position.toFloat()/duration).coerceIn(0f,1f) else 0f
+                            BoxWithConstraints(
+                                Modifier.weight(1f).padding(horizontal=6.dp).height(40.dp)
+                                    .semantics {
+                                        contentDescription="Playback position"
+                                        progressBarRangeInfo=ProgressBarRangeInfo(progress,0f..1f)
+                                        setProgress { requested ->
+                                            if(duration>0L && !decoderBusy) {
+                                                requestSeek((requested.coerceIn(0f,1f)*duration)
+                                                    .toLong().coerceIn(0L,duration))
+                                                true
+                                            } else false
+                                        }
+                                    }
+                                    .pointerInput(duration,decoderBusy) {
+                                        if(duration>0L && !decoderBusy) detectTapGestures { offset ->
+                                            val value=(offset.x/size.width.coerceAtLeast(1)).coerceIn(0f,1f)
+                                            scrubFraction=value
+                                            requestSeek((value*duration).toLong().coerceIn(0L,duration))
+                                            controlTick++
+                                        }
+                                    }
+                                    .pointerInput(duration,decoderBusy) {
+                                        if(duration>0L && !decoderBusy) detectDragGestures(
+                                            onDragStart={ offset ->
+                                                scrubbing=true
+                                                scrubFraction=(offset.x/size.width.coerceAtLeast(1)).coerceIn(0f,1f)
+                                                controlTick++
+                                            },
+                                            onDragEnd={
+                                                requestSeek((scrubFraction*duration).toLong().coerceIn(0L,duration))
+                                                scrubbing=false
+                                                controlTick++
+                                            },
+                                            onDragCancel={scrubbing=false;controlTick++},
+                                            onDrag={change,_ ->
+                                                change.consume()
+                                                scrubbing=true
+                                                scrubFraction=(change.position.x/size.width.coerceAtLeast(1)).coerceIn(0f,1f)
+                                                controlTick++
+                                            }
+                                        )
+                                    }
+                            ) {
+                                val safeProgress=progress.coerceIn(0f,1f)
+                                Box(Modifier.align(Alignment.CenterStart).fillMaxWidth()
+                                    .height(4.dp).clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha=.32f)))
+                                Box(Modifier.align(Alignment.CenterStart).fillMaxWidth(safeProgress)
+                                    .height(4.dp).clip(RoundedCornerShape(50)).background(Accent))
+                                Box(Modifier.align(Alignment.CenterStart)
+                                    .offset(x=(maxWidth-8.dp).coerceAtLeast(0.dp)*safeProgress)
+                                    .size(8.dp).clip(RoundedCornerShape(50)).background(Accent)
+                                    .border(1.dp,Color.White,RoundedCornerShape(50)))
+                            }
+                            Text(
+                                text=clock(duration),
+                                color=Color.White,
+                                fontSize=playerTimeFontSize,
+                                fontWeight=FontWeight.SemiBold,
+                                maxLines=1,
+                                softWrap=false,
+                                overflow=TextOverflow.Clip,
+                                textAlign=androidx.compose.ui.text.style.TextAlign.Center,
+                                modifier=Modifier.width(playerTimeWidth)
+                            )
                         }
                         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceAround) {
                             PlayerAction(Icons.Default.Lock,"Lock",landscape){
@@ -2032,14 +2735,27 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 if(!inPip && brightnessPopup) PlayerLevelDialog("Brightness",brightnessLevel,{setBrightness(it)},{brightnessPopup=false;controlTick++})
                 if(!inPip && playbackError!=null && !decoderBusy) {
                     AlertDialog(
-                        onDismissRequest={playbackError=null},
-                        title={Text("Playback needs another decoder")},
-                        text={Text("Videonic couldn't decode this video using the selected decoder. " +
-                            "You can retry using the built-in Android decoder choices. " +
-                            "Some codecs (including certain 10-bit formats) may not be supported by this phone. " +
-                            playbackError.orEmpty())},
+                        onDismissRequest={
+                            val failedResume=resumePositionFailed
+                            playbackError=null
+                            resumePositionFailed=false
+                            if(failedResume) closePlayer()
+                        },
+                        title={Text(if(resumePositionFailed) "Couldn't resume video" else "Playback needs another decoder")},
+                        text={Text(if(resumePositionFailed) playbackError.orEmpty() else
+                            "Videonic couldn't decode this video using the selected decoder. " +
+                                "You can retry using the built-in Android decoder choices. " +
+                                "Some codecs (including certain 10-bit formats) may not be supported by this phone. " +
+                                playbackError.orEmpty())},
                         confirmButton={
-                            Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                            if(resumePositionFailed) {
+                                TextButton(onClick={
+                                    val video=playing
+                                    playbackError=null
+                                    resumePositionFailed=false
+                                    if(video!=null) startVideo(video,library.position(video.id))
+                                }) { Text("Retry resume") }
+                            } else Row(horizontalArrangement=Arrangement.spacedBy(4.dp)) {
                                 TextButton(onClick={
                                     playbackError=null
                                     if(decoderMode=="software" && decoderFallback) {
@@ -2056,7 +2772,12 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                 }) { Text("Retry automatic") }
                             }
                         },
-                        dismissButton={TextButton(onClick={playbackError=null}) {Text("Close")}}
+                        dismissButton={TextButton(onClick={
+                            val failedResume=resumePositionFailed
+                            playbackError=null
+                            resumePositionFailed=false
+                            if(failedResume) closePlayer()
+                        }) {Text(if(resumePositionFailed) "Close player" else "Close")}}
                     )
                 }
                 if(!inPip && decoderPicker) DecoderChoiceSheet(
@@ -2087,7 +2808,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     onDismiss={speedDialog=false;controlTick++}
                 )
             }
-        } else {
+        } else libraryStateHolder.SaveableStateProvider("library") {
             Scaffold(
                 containerColor=if(dark)surface else if(tab=="Me")Pale else Color.White,
                 topBar={
@@ -2105,7 +2826,10 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             verticalAlignment=Alignment.CenterVertically) {
                             if(!root) {
                                 Surface(Modifier.size(44.dp).clickable {
-                                    if(folder!=null)folder=null else subpage=parentPage(subpage)
+                                    when {
+                                        folder!=null -> folder=null
+                                        else -> subpage=parentPage(subpage)
+                                    }
                                     query=""
                                 },shape=RoundedCornerShape(50),color=MaterialTheme.colorScheme.surface) {
                                     Box(contentAlignment=Alignment.Center){Icon(Icons.Default.ArrowBack,"Back",tint=textColor)}
@@ -2143,7 +2867,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                     Spacer(Modifier.width(9.dp))
                                     Text(sortDescription(sort),color=textColor,fontWeight=FontWeight.SemiBold,fontSize=14.sp,maxLines=1)
                                 }
-                                IconButton(onClick={grid=!grid;library.setGrid(grid)}){
+                                IconButton(onClick={grid=!grid;library.setGrid(grid);appPrefs.edit().putBoolean("videos_grid_view",grid).apply()}){
                                     Icon(if(grid)Icons.Default.ViewList else Icons.Default.GridView,
                                         "Change view",tint=Muted)
                                 }
@@ -2156,7 +2880,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         if(root && tab=="Recent") {
                             Row(Modifier.fillMaxWidth().padding(start=22.dp,end=22.dp,bottom=15.dp),
                                 verticalAlignment=Alignment.CenterVertically) {
-                                Text("${recent.size} recently watched",Modifier.weight(1f),
+                                Text("${recentVideos.size} recently watched",Modifier.weight(1f),
                                     color=Muted,fontSize=14.sp)
                                 if(recent.isNotEmpty()) Text("Clear",color=Color(0xFFD92D20),
                                     fontSize=14.sp,fontWeight=FontWeight.Bold,
@@ -2216,6 +2940,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                                         (android.view.LayoutInflater.from(ctx)
                                                             .inflate(R.layout.videonic_player_texture,null) as PlayerView).apply {
                                                             useController=false
+                                                            setKeepContentOnPlayerReset(true)
                                                             resizeMode=AspectRatioFrameLayout.RESIZE_MODE_FIT
                                                             player=controller
                                                         }
@@ -2240,6 +2965,9 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                     IconButton(onClick={closePlayer()},modifier=Modifier.clip(RoundedCornerShape(50))){Icon(Icons.Default.Close,"Close player")}
                                 }
                             }
+                        }
+                        if(!inPip && adsCanBeRequested) {
+                            AdMobBanner(Modifier.padding(top=6.dp,bottom=4.dp))
                         }
                         VideonicBottomNavigation(tab,navigationStyle=="glass") { name ->
                             tab=name;folder=null;subpage=null;query=""
@@ -2330,33 +3058,47 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             TextButton(onClick={context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:${context.packageName}")))}) {Text("Open app settings")}
                         }
                     } else if(loading && tab!="Me") {
-                        Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){Column(horizontalAlignment=Alignment.CenterHorizontally) {CircularProgressIndicator();Spacer(Modifier.height(12.dp));Text("Scanning videos...",color=Muted)}}
+                        Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){CircularProgressIndicator()}
                     } else if(scanError!=null && tab!="Me") {
                         EmptyState("Unable to scan videos",scanError.orEmpty()) {Button(onClick={refresh()}){Text("Retry")}}
                     } else if(tab=="Me") {
                         when(subpage) {
                             "Favorites" -> ReferenceFavoritesScreen(
                                 videos=videos.filter{it.id.toString() in availableFavorites}.filter{it.title.contains(query,true)},
-                                favorites=availableFavorites,grid=grid,onOpen={openVideo(it)},onMenu={videoMenu=it},
+                                favorites=availableFavorites,grid=favoritesGrid,onOpen={openVideo(it)},onMenu={videoMenu=it},
                                 onFavorite={video->library.toggleFavorite(video.id);favorites=library.favorites()},
                                 selected=selectedIds,
                                 onSelect={id->selectedIds=if(id in selectedIds)selectedIds-id else selectedIds+id}
                             )
                             "Playlists" -> {
                                 if(playlistNames.isEmpty()) ReferenceEmptyPlaylist(onCreate={playlistDialog=true})
-                                else ReferencePlaylistList(playlistNames,library,grid) { name ->subpage="Playlist:$name" }
+                                else ReferencePlaylistList(playlistNames,library,playlistGrid) { name ->subpage="Playlist:$name" }
                             }
                             "Decoder" -> ReferenceDecoderSettingsScreen(
                                 mode=decoderMode,fallback=decoderFallback,busy=decoderBusy,
                                 onMode={selectDecoder(it)},onFallback={selectDecoder(decoderMode,it)}
                             )
-                            "Theme" -> ReferenceThemeScreen(themeMode) { choice ->
-                                themeMode=choice;appPrefs.edit().putString("appearance_mode",choice).apply()
-                            }
-                            "Private Folder" -> SecurePrivateFolder(onImportedOriginalRemoved={refreshPending.intValue++},onPlay={ file,name ->
-                                openVideo(LocalVideo(-(file.name.hashCode().toLong().and(0x7fffffffL)+1L),Uri.fromFile(file),name,0L,file.length(),"Private",System.currentTimeMillis()))
-                            })
-                            "Recycle Bin" -> RecycleBinScreen(onChanged={refreshPending.value++})
+                            "Theme" -> ReferenceThemeScreen(
+                                mode=themeMode,
+                                selectedColor=themeColor,
+                                customColor=customThemeHex,
+                                onModeChange={choice->
+                                    themeMode=choice
+                                    appPrefs.edit().putString("appearance_mode",choice).apply()
+                                },
+                                onColorChange={choice->
+                                    themeColor=choice
+                                    appPrefs.edit().putString("theme_color",choice).apply()
+                                },
+                                onCustomColorChange={hex->
+                                    customThemeHex=hex
+                                    themeColor="custom"
+                                    appPrefs.edit().putString("custom_theme_color",hex)
+                                        .putString("theme_color","custom").apply()
+                                }
+                            )
+                            "Recycle Bin" -> if(Build.VERSION.SDK_INT>=30)
+                                RecycleBinScreen(onChanged={refreshPending.value++}) else Unit
                             "Privacy Policy", "Terms of Use", "Permissions & Storage", "Open Source Licenses" -> PolicyScreen(subpage!!)
                             "Support & Feedback" -> FeedbackScreen()
                             "Settings" -> ReferenceSettingsScreen(
@@ -2391,9 +3133,8 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                 onTheme={subpage="Theme"},
                                 onGrid={requested ->
                                     grid=requested
-                                    folderGrid=requested
                                     library.setGrid(requested)
-                                    appPrefs.edit().putBoolean("folder_grid_view",requested).apply()
+                                    appPrefs.edit().putBoolean("videos_grid_view",requested).apply()
                                 },
                                 onNavigationStyle={navigationStyleDialog=true},
                                 decoderMode=decoderMode,
@@ -2409,7 +3150,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                             Modifier.size(100.dp).clip(RoundedCornerShape(22.dp)))
                                         Spacer(Modifier.height(16.dp))
                                         Text("Videonic Player",fontWeight=FontWeight.ExtraBold,fontSize=27.sp)
-                                        Text("Version 1.0.0",color=Accent,modifier=Modifier.padding(8.dp))
+                                        Text("Version ${BuildConfig.VERSION_NAME}",color=Accent,modifier=Modifier.padding(8.dp))
                                     }
                                 }
                                 item {
@@ -2424,10 +3165,18 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                         Column {
                                             listOf("Privacy Policy","Terms of Use","Open Source Licenses","Permissions & Storage").forEachIndexed {index,name ->
                                                 ReferenceMeRow(when(index){0->Icons.Default.Shield;1->Icons.Default.Description;2->Icons.Default.Code;else->Icons.Default.Storage},
-                                                    name,"Read more",Accent,Color(0xFFDFEAFE)){subpage=name}
+                                                    name,"Read more",Accent,MaterialTheme.colorScheme.primaryContainer){subpage=name}
                                                 if(index<3)HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.22f))
                                             }
                                         }
+                                    }
+                                }
+                                if(privacyOptionsRequired) item {
+                                    TextButton(
+                                        onClick={activity::showAdPrivacyOptions},
+                                        modifier=Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Privacy options")
                                     }
                                 }
                             }
@@ -2439,7 +3188,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                     Icon(Icons.Default.Add,null);Spacer(Modifier.width(6.dp));Text("Add videos")
                                 }
                                 Row(Modifier.fillMaxWidth().padding(16.dp),verticalAlignment=Alignment.CenterVertically){Text("${set.size} videos",Modifier.weight(1f),color=Muted);TextButton(onClick={confirmPlaylistDelete=name}){Text("Delete playlist")}}
-                                VideoList(set.mapNotNull{id->videos.find{it.id.toString()==id}}.filter{it.title.contains(query,true)},grid,library,{openVideo(it)},{videoMenu=it},favorites,"Playlist is empty",selectedIds,{id->selectedIds=if(id in selectedIds)selectedIds-id else selectedIds+id})
+                                VideoList(set.mapNotNull{id->videos.find{it.id.toString()==id}}.filter{it.title.contains(query,true)},playlistGrid,library,{openVideo(it)},{videoMenu=it},favorites,"Playlist is empty",selectedIds,{id->selectedIds=if(id in selectedIds)selectedIds-id else selectedIds+id})
                             } else MeScreen(videos,availableFavorites,playlistNames,library,{destination -> query="";subpage=destination})
                         }
                      } else if(tab=="Folders" && folder==null) {
@@ -2455,7 +3204,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         FolderLibraryHome(
                             folders=groups,grid=folderGrid,query=query,
                             showSearch=librarySearchVisible || query.isNotBlank(),
-                            descending=folderDescending,
+                            descending=folderDescending,adsCanBeRequested=adsCanBeRequested,
                             onToggleSearch={librarySearchVisible=!librarySearchVisible;if(!librarySearchVisible)query=""},
                             onToggleSort={sortDialog=true},
                             onToggleGrid={folderGrid=!folderGrid;appPrefs.edit().putBoolean("folder_grid_view",folderGrid).apply()},
@@ -2464,7 +3213,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         )
                     } else {
                         val shown=when(tab){
-                            "Recent"-> recent.mapNotNull{id->videos.find{it.id.toString()==id}}
+                            "Recent"-> recentVideos
                             "Folders"-> videos.filter{it.folder==folder}
                             else-> videos
                         }.filter{it.title.contains(query,true)}.let { items ->
@@ -2480,6 +3229,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             else if(tab=="Videos" && folder==null) VideosLibraryHome(
                                 videos=shown,grid=grid,sortLabel=sort,query=query,
                                 showSearch=librarySearchVisible || query.isNotBlank(),
+                                adsCanBeRequested=adsCanBeRequested,
                                 library=library,selected=selectedIds,
                                 onSelect={id->selectedIds=if(id in selectedIds)selectedIds-id else selectedIds+id},
                                 onOpen={openVideo(it)},onMenu={videoMenu=it},
@@ -2498,7 +3248,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                         else startVideo(lastVideo,library.position(lastVideo.id).coerceAtLeast(0L))
                                     }
                                 },
-                                onToggleGrid={grid=!grid;library.setGrid(grid)},
+                                onToggleGrid={grid=!grid;library.setGrid(grid);appPrefs.edit().putBoolean("videos_grid_view",grid).apply()},
                                 onOpenSort={sortDialog=true},onQueryChange={query=it}
                             )
                             else VideoList(shown,if(tab=="Folders")folderGrid else grid,library,{openVideo(it)},{videoMenu=it},favorites,
@@ -2569,13 +3319,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
             }},confirmButton={Button(enabled=renameText.isNotBlank(),onClick={
                 val filename=renameText.trim()
                 renameTarget=null
-                if(Build.VERSION.SDK_INT>=30){
-                    runCatching {
-                        val request=MediaStore.createWriteRequest(context.contentResolver,listOf(video.uri))
-                        renameAfterConsent=video to filename
-                        renameLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-                    }.onFailure {notice="Unable to request rename: ${it.localizedMessage}"}
-                } else notice="Renaming in this build requires Android 11 or newer"
+                pendingVideoMutation=VideoFileMutation.Rename(video,filename)
             },shape=RoundedCornerShape(50.dp)){Text("Rename")}},dismissButton={TextButton(onClick={renameTarget=null}){Text("Cancel")}}
         ) }
         if(bulkPlaylist) AlertDialog(
@@ -2587,7 +3331,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 Text("${selectedIds.size} selected videos",color=Muted,fontSize=13.sp)
                 Text("Choose playlists, then tap Done to save.",fontSize=12.sp,color=Muted)
                 Surface(shape=RoundedCornerShape(14.dp),
-                    color=MaterialTheme.colorScheme.primaryContainer.copy(alpha=.45f),
+                    color=MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),
                     modifier=Modifier.fillMaxWidth().clickable {
                         // Use the same Create dialog as the single-video picker.
                         // Keep bulk edits in memory; do not save until Done.
@@ -2614,8 +3358,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         else -> null
                     }
                     Surface(shape=RoundedCornerShape(12.dp),
-                        color=if(state==true) MaterialTheme.colorScheme.primaryContainer.copy(alpha=.52f)
-                              else MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),
+                        color=MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),
                         modifier=Modifier.fillMaxWidth().clickable {
                             bulkPlaylistEdits=bulkPlaylistEdits+(name to (state!=true))
                         }) {
@@ -2630,7 +3373,11 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                                 Box(Modifier.size(48.dp),contentAlignment=Alignment.Center) {
                                     Icon(Icons.Default.Remove,"Some selected videos",tint=Accent)
                                 }
-                            } else Checkbox(checked=state,onCheckedChange=null)
+                            } else Icon(
+                                if(state) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                if(state) "Selected" else "Not selected",
+                                tint=Accent
+                            )
                         }
                     }
                 }
@@ -2665,10 +3412,11 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     Text(if(chosen.size==1)"Delete video" else "Delete ${chosen.size} videos",
                         fontSize=23.sp,fontWeight=FontWeight.ExtraBold,color=Ink)
                     Text("Choose what happens to the selected ${if(chosen.size==1)"video" else "videos"}.",color=Muted,fontSize=14.sp)
-                    DeleteOption(Icons.Default.RestoreFromTrash,"Move to Recycle Bin",
-                        "Can be restored while Android keeps it in Trash",Color(0xFF2563EB)) {
-                        deleteChoices=emptyList();pendingTrash=chosen
-                    }
+                    if(Build.VERSION.SDK_INT>=30) DeleteOption(Icons.Default.RestoreFromTrash,
+                        "Move to Recycle Bin","Can be restored while Android keeps it in Trash",
+                        Color(0xFFE50914)) {
+                            deleteChoices=emptyList();pendingTrash=chosen
+                        }
                     DeleteOption(Icons.Default.DeleteForever,"Delete Permanently",
                         "Cannot be undone",Color(0xFFD92D20)) {
                         deleteChoices=emptyList();pendingDelete=chosen
@@ -2683,12 +3431,8 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 title={Text("Permanently delete ${if(chosen.size==1)"this video" else "${chosen.size} videos"}?",fontWeight=FontWeight.ExtraBold)},
                 text={Text("This cannot be undone. Android will ask you to authorize removal of the original ${if(chosen.size==1)"file" else "files"}.")},
                 confirmButton={Button(onClick={
-                    if(Build.VERSION.SDK_INT>=30) {
-                        runCatching {
-                            val request=MediaStore.createDeleteRequest(context.contentResolver,chosen.map{it.uri})
-                            deleteLauncher.launch(IntentSenderRequest.Builder(request.intentSender).build())
-                        }.onFailure{ notice="Delete request failed: ${it.localizedMessage}";pendingDelete=emptyList() }
-                    } else {notice="Permanent deletion in this build requires Android 11 or newer";pendingDelete=emptyList()}
+                    pendingDelete=emptyList()
+                    pendingVideoMutation=VideoFileMutation.Delete(chosen)
                 },colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error),
                   shape=RoundedCornerShape(50.dp)){Text("Delete permanently")}},
                 dismissButton={TextButton(onClick={pendingDelete=emptyList()}){Text("Cancel")}}
@@ -2697,14 +3441,10 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
         pendingTrash.takeIf { it.isNotEmpty() }?.let { chosen -> AlertDialog(
             onDismissRequest={pendingTrash=emptyList()},shape=RoundedCornerShape(28.dp),
             title={Text(if(chosen.size==1)"Move video to Recycle Bin?" else "Move ${chosen.size} videos to Recycle Bin?",fontWeight=FontWeight.ExtraBold)},
-            text={Text("Android will ask permission. You can restore the video from Recycle Bin while it remains in Trash.")},
+            text={Text("A protected copy will be saved in Recycle Bin before Android removes the original video.")},
             confirmButton={Button(onClick={
-                if(Build.VERSION.SDK_INT>=30){
-                    runCatching {
-                        val pi=MediaStore.createTrashRequest(context.contentResolver,chosen.map{it.uri},true)
-                        trashLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                    }.onFailure{notice="Trash request failed: ${it.localizedMessage}";pendingTrash=emptyList()}
-                }else{notice="Recycle Bin requires Android 11 or newer";pendingTrash=emptyList()}
+                pendingVideoMutation=VideoFileMutation.Trash(chosen)
+                pendingTrash=emptyList()
             },shape=RoundedCornerShape(50.dp)){Text("Move to Recycle Bin")}},
             dismissButton={TextButton(onClick={pendingTrash=emptyList()}){Text("Cancel")}}
         ) }
@@ -2753,7 +3493,11 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 if(tab=="Folders") {
                     folderGrid=requested
                     appPrefs.edit().putBoolean("folder_grid_view",requested).apply()
-                } else { grid=requested;library.setGrid(requested) }
+                } else {
+                    grid=requested
+                    library.setGrid(requested)
+                    appPrefs.edit().putBoolean("videos_grid_view",requested).apply()
+                }
             },
             onDismiss={sortDialog=false}
         )
@@ -2852,9 +3596,10 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                         }
                         context.startActivity(Intent.createChooser(share,"Share video"));videoMenu=null
                     }
-                    SheetAction(Icons.Default.Edit,"Rename",Color(0xFFD97706)) {
-                        renameTarget=video;renameText=video.title;videoMenu=null
-                    }
+                    if(Build.VERSION.SDK_INT>=30) SheetAction(Icons.Default.Edit,"Rename",
+                        Color(0xFFD97706)) {
+                            renameTarget=video;renameText=video.title;videoMenu=null
+                        }
                     SheetAction(Icons.Default.Info,"Details",Muted) {
                         videoMenu=null;detailTarget=video
                     }
@@ -2879,7 +3624,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 verticalArrangement=Arrangement.spacedBy(9.dp)) {
                 Text(video.title,maxLines=2,overflow=TextOverflow.Ellipsis,color=Muted,fontSize=13.sp)
                 Text("Select playlists, then tap Done to save.",fontSize=12.sp,color=Muted)
-                Surface(shape=RoundedCornerShape(14.dp),color=MaterialTheme.colorScheme.primaryContainer.copy(alpha=.45f),modifier=Modifier.fillMaxWidth().clickable{
+                Surface(shape=RoundedCornerShape(14.dp),color=MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),modifier=Modifier.fillMaxWidth().clickable{
                     playlistCreateFor=video
                     newPlaylistName=""
                     addToPlaylist=null
@@ -2894,8 +3639,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                     val checked=name in playlistSelection
                     Surface(
                         shape=RoundedCornerShape(12.dp),
-                        color=if(checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha=.52f)
-                              else MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),
+                        color=MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.4f),
                         modifier=Modifier.fillMaxWidth().clickable {
                             playlistSelection=if(checked) playlistSelection-name else playlistSelection+name
                         }
@@ -2906,7 +3650,11 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                             Text(name,Modifier.weight(1f),maxLines=1,overflow=TextOverflow.Ellipsis)
                             // Checkbox visually reflects the temporary selection; its parent
                             // row handles clicks so one tap always toggles exactly once.
-                            Checkbox(checked=checked,onCheckedChange=null)
+                            Icon(
+                                if(checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                if(checked) "Selected" else "Not selected",
+                                tint=Accent
+                            )
                         }
                     }
                 }
@@ -2922,7 +3670,7 @@ private fun VideonicApp(controller: MediaController?, activity: MainActivity, in
                 }
                 addToPlaylist=null
                 playlistSelection=emptySet()
-            }){Text("Done")}},
+            }){Text("Done",color=Muted)}},
             dismissButton={TextButton(onClick={
                 addToPlaylist=null
                 playlistSelection=emptySet()
@@ -3122,12 +3870,12 @@ private fun ReferenceEmptyPlaylist(onCreate:()->Unit) {
         Column(horizontalAlignment=Alignment.CenterHorizontally) {
             Box(Modifier.size(width=215.dp,height=169.dp),contentAlignment=Alignment.Center) {
                 Box(Modifier.size(154.dp,130.dp).offset(x=(-29).dp,y=(-8).dp)
-                    .clip(RoundedCornerShape(28.dp)).background(Color(0xFFD6E4FF)))
+                    .clip(RoundedCornerShape(28.dp)).background(Color(0xFFFFD4D4)))
                 Box(Modifier.size(162.dp,140.dp).offset(x=24.dp,y=(-18).dp)
-                    .clip(RoundedCornerShape(28.dp)).background(Color(0xFFBFD3FF)))
+                    .clip(RoundedCornerShape(28.dp)).background(Color(0xFFFFB3B3)))
                 Box(Modifier.size(155.dp,120.dp).offset(y=18.dp)
                     .clip(RoundedCornerShape(26.dp))
-                    .background(Brush.linearGradient(listOf(Color(0xFF3B82F6),Color(0xFF4338CA)))),
+                    .background(Brush.linearGradient(listOf(Color(0xFFE50914),Color(0xFF990000)))),
                     contentAlignment=Alignment.Center) {
                     Icon(Icons.Default.PlaylistPlay,null,tint=Color.White,modifier=Modifier.size(57.dp))
                 }
@@ -3158,7 +3906,7 @@ private fun ReferencePlaylistList(names:List<String>,library:LocalLibrary,grid:B
                     shadowElevation=2.dp,modifier=Modifier.fillMaxWidth().clip(RoundedCornerShape(23.dp)).clickable{onOpen(name)}) {
                     Column(Modifier.padding(18.dp)) {
                         Box(Modifier.size(55.dp).clip(RoundedCornerShape(17.dp))
-                            .background(Brush.linearGradient(listOf(Color(0xFF3B82F6),Color(0xFF4338CA)))),
+                            .background(Brush.linearGradient(listOf(Color(0xFFE50914),Color(0xFF990000)))),
                             contentAlignment=Alignment.Center) {
                             Icon(Icons.Default.PlaylistPlay,null,tint=Color.White,modifier=Modifier.size(28.dp))
                         }
@@ -3179,7 +3927,7 @@ private fun ReferencePlaylistList(names:List<String>,library:LocalLibrary,grid:B
                 shadowElevation=2.dp,modifier=Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).clickable{onOpen(name)}) {
                 Row(Modifier.padding(18.dp),verticalAlignment=Alignment.CenterVertically) {
                     Box(Modifier.size(57.dp).clip(RoundedCornerShape(18.dp))
-                        .background(Brush.linearGradient(listOf(Color(0xFF3B82F6),Color(0xFF4338CA)))),
+                        .background(Brush.linearGradient(listOf(Color(0xFFE50914),Color(0xFF990000)))),
                         contentAlignment=Alignment.Center) {
                         Icon(Icons.Default.PlaylistPlay,null,tint=Color.White,modifier=Modifier.size(31.dp))
                     }
@@ -3228,6 +3976,9 @@ private fun ReferenceFavoritesScreen(videos:List<LocalVideo>,favorites:Set<Strin
                         }
                         IconButton(onClick={onFavorite(video)},modifier=Modifier.size(38.dp)) {
                             Icon(Icons.Default.Favorite,"Remove favorite",tint=Color(0xFFE73559))
+                        }
+                        IconButton(onClick={onMenu(video)},modifier=Modifier.size(38.dp)) {
+                            Icon(Icons.Default.MoreVert,"More options",tint=Muted)
                         }
                     }
                 }
@@ -3329,19 +4080,19 @@ private fun ReferenceSettingsScreen(
             modifier=Modifier.padding(top=2.dp,start=5.dp))}
         item {
             ReferenceSectionCard {
-                ReferenceSettingEntry(Icons.Default.PlayArrow,"Resume playback",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.PlayArrow,"Resume playback",Accent,MaterialTheme.colorScheme.primaryContainer,
                     checked=resumePlayback,onChecked=onResume)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.SkipNext,"Auto-play next",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.SkipNext,"Auto-play next",Accent,MaterialTheme.colorScheme.primaryContainer,
                     checked=autoPlayNext,onChecked=onAutoPlay)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.Speed,"Default speed",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.Speed,"Default speed",Accent,MaterialTheme.colorScheme.primaryContainer,
                     value="${speedLabel(defaultSpeed)}x",onClick=onSpeed)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.Restore,"Seek duration",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.Restore,"Seek duration",Accent,MaterialTheme.colorScheme.primaryContainer,
                     value="$seekSeconds sec",onClick=onSeek)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.Memory,"Decoder",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.Memory,"Decoder",Accent,MaterialTheme.colorScheme.primaryContainer,
                     value=decoderModeLabel(decoderMode),onClick=onDecoderInfo)
             }
         }
@@ -3369,13 +4120,13 @@ private fun ReferenceSettingsScreen(
                 ReferenceSettingEntry(Icons.Default.GridView,"Grid view",Color(0xFFD97706),Color(0xFFFFEDCA),
                     checked=grid,onChecked=onGrid)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.AutoAwesome,"Bottom navigation",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.AutoAwesome,"Bottom navigation",Accent,MaterialTheme.colorScheme.primaryContainer,
                     value=if(navigationStyle=="glass")"Liquid glass" else "Classic",onClick=onNavigationStyle)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.ScreenRotation,"Auto rotate",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.ScreenRotation,"Auto rotate",Accent,MaterialTheme.colorScheme.primaryContainer,
                     checked=autoRotate,onChecked=onAutoRotate)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.12f))
-                ReferenceSettingEntry(Icons.Default.LightMode,"Keep screen awake",Accent,Color(0xFFDFEAFE),
+                ReferenceSettingEntry(Icons.Default.LightMode,"Keep screen awake",Accent,MaterialTheme.colorScheme.primaryContainer,
                     checked=keepScreenOn,onChecked=onKeepScreenOn)
             }
         }
@@ -3384,15 +4135,25 @@ private fun ReferenceSettingsScreen(
 }
 
 @Composable
-private fun ReferenceThemeScreen(mode:String,onChange:(String)->Unit) {
-    Column(Modifier.fillMaxSize().padding(horizontal=20.dp,vertical=16.dp)) {
+private fun ReferenceThemeScreen(
+    mode:String,
+    selectedColor:String,
+    customColor:String,
+    onModeChange:(String)->Unit,
+    onColorChange:(String)->Unit,
+    onCustomColorChange:(String)->Unit
+) {
+    var showCustomColorPicker by remember { mutableStateOf(false) }
+    val paletteColumns=if(LocalConfiguration.current.screenWidthDp<360)2 else 3
+    Column(Modifier.fillMaxSize().padding(horizontal=20.dp,vertical=16.dp)
+        .verticalScroll(rememberScrollState())) {
         Text("Choose how Videonic Player looks. System follows your phone setting.",
             color=Muted,fontSize=14.sp,lineHeight=23.sp)
         Spacer(Modifier.height(23.dp))
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(11.dp)) {
             listOf("light","dark","system").forEach { option ->
                 val active=mode==option
-                Column(Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable{onChange(option)},horizontalAlignment=Alignment.CenterHorizontally) {
+                Column(Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable{onModeChange(option)},horizontalAlignment=Alignment.CenterHorizontally) {
                     val light=Color(0xFFF4F6FA)
                     val night=Color(0xFF0F172A)
                     Surface(shape=RoundedCornerShape(20.dp),color=if(option=="dark")night else light,
@@ -3427,7 +4188,149 @@ private fun ReferenceThemeScreen(mode:String,onChange:(String)->Unit) {
                 }
             }
         }
+        Spacer(Modifier.height(26.dp))
+        Text("Theme color",fontWeight=FontWeight.Bold,fontSize=18.sp)
+        Text("Choose an accent for buttons, selections and highlights.",
+            color=Muted,fontSize=13.sp,lineHeight=20.sp)
+        Spacer(Modifier.height(12.dp))
+        ThemeColorOptions.chunked(paletteColumns).forEach { row ->
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                row.forEach { option ->
+                    val active=selectedColor==option.id
+                    Surface(
+                        modifier=Modifier.weight(1f).clip(RoundedCornerShape(16.dp))
+                            .clickable(onClickLabel="Use ${option.label} theme color") {
+                                onColorChange(option.id)
+                            },
+                        shape=RoundedCornerShape(16.dp),
+                        color=MaterialTheme.colorScheme.surface,
+                        border=BorderStroke(
+                            if(active)2.dp else 1.dp,
+                            if(active)MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.outline.copy(alpha=.25f)
+                        )
+                    ) {
+                        Column(
+                            Modifier.padding(vertical=12.dp,horizontal=8.dp),
+                            horizontalAlignment=Alignment.CenterHorizontally,
+                            verticalArrangement=Arrangement.spacedBy(7.dp)
+                        ) {
+                            Box(
+                                Modifier.size(34.dp).clip(RoundedCornerShape(100))
+                                    .background(Brush.linearGradient(option.swatchColors)),
+                                contentAlignment=Alignment.Center
+                            ) {
+                                if(active) Icon(Icons.Default.Check,"Selected",tint=Color.White,
+                                    modifier=Modifier.size(18.dp))
+                            }
+                            Text(option.label,fontWeight=if(active)FontWeight.Bold else FontWeight.Medium,
+                                fontSize=12.sp,maxLines=1)
+                        }
+                    }
+                }
+                repeat(paletteColumns-row.size) { Spacer(Modifier.weight(1f)) }
+            }
+            Spacer(Modifier.height(9.dp))
+        }
+        val customActive=selectedColor=="custom"
+        val customSwatch=Color(parseThemeHex(customColor) ?: AndroidColor.parseColor("#F97316"))
+        Surface(
+            modifier=Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                .clickable {
+                    onColorChange("custom")
+                    showCustomColorPicker=true
+                },
+            shape=RoundedCornerShape(16.dp),
+            color=MaterialTheme.colorScheme.surface,
+            border=BorderStroke(if(customActive)2.dp else 1.dp,
+                if(customActive)MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.outline.copy(alpha=.25f))
+        ) {
+            Row(Modifier.padding(13.dp),verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(38.dp).clip(RoundedCornerShape(100)).background(customSwatch),
+                    contentAlignment=Alignment.Center) {
+                    if(customActive) Icon(Icons.Default.Check,"Selected",tint=Color.White,
+                        modifier=Modifier.size(19.dp))
+                }
+                Column(Modifier.weight(1f)) {
+                    Text("Custom",fontWeight=if(customActive)FontWeight.Bold else FontWeight.Medium)
+                    Text(customColor,color=Muted,fontSize=12.sp)
+                }
+                Icon(Icons.Default.Colorize,"Choose custom color",tint=Accent,
+                    modifier=Modifier.size(21.dp))
+            }
+        }
     }
+    if(showCustomColorPicker) CustomThemeColorDialog(
+        initialColor=customColor,
+        onDismiss={showCustomColorPicker=false},
+        onApply={hex->
+            onCustomColorChange(hex)
+            showCustomColorPicker=false
+        }
+    )
+}
+
+@Composable
+private fun CustomThemeColorDialog(initialColor:String,onDismiss:()->Unit,onApply:(String)->Unit) {
+    val startingColor=parseThemeHex(initialColor) ?: AndroidColor.parseColor("#F97316")
+    var red by remember(initialColor) { mutableFloatStateOf(AndroidColor.red(startingColor).toFloat()) }
+    var green by remember(initialColor) { mutableFloatStateOf(AndroidColor.green(startingColor).toFloat()) }
+    var blue by remember(initialColor) { mutableFloatStateOf(AndroidColor.blue(startingColor).toFloat()) }
+    var hex by remember(initialColor) { mutableStateOf(themeHex(startingColor)) }
+    val previewColor=Color(AndroidColor.rgb(red.toInt(),green.toInt(),blue.toInt()))
+    fun updateChannel(channel:Int,value:Float) {
+        when(channel) {
+            0 -> red=value
+            1 -> green=value
+            else -> blue=value
+        }
+        hex=themeHex(AndroidColor.rgb(red.toInt(),green.toInt(),blue.toInt()))
+    }
+    AlertDialog(
+        onDismissRequest=onDismiss,
+        shape=RoundedCornerShape(24.dp),
+        title={Text("Custom theme color",fontWeight=FontWeight.Bold)},
+        text={Column(Modifier.heightIn(max=460.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            Surface(shape=RoundedCornerShape(13.dp),color=previewColor,
+                modifier=Modifier.fillMaxWidth().height(40.dp)) {}
+            OutlinedTextField(
+                value=hex,
+                onValueChange={value->
+                    val cleaned=value.filter { it=='#' || it.isDigit() || it.lowercaseChar() in 'a'..'f' }
+                        .take(7).uppercase(Locale.US)
+                    hex=cleaned
+                    parseThemeHex(cleaned)?.let { color ->
+                        red=AndroidColor.red(color).toFloat()
+                        green=AndroidColor.green(color).toFloat()
+                        blue=AndroidColor.blue(color).toFloat()
+                    }
+                },
+                label={Text("Hex color")},
+                placeholder={Text("#RRGGBB")},
+                singleLine=true,
+                shape=RoundedCornerShape(13.dp),
+                modifier=Modifier.fillMaxWidth()
+            )
+            listOf("Red" to red,"Green" to green,"Blue" to blue).forEachIndexed { index,(label,value) ->
+                Column {
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                        verticalAlignment=Alignment.CenterVertically) {
+                        Text(label,fontWeight=FontWeight.Medium)
+                        Text(value.toInt().toString(),color=Muted,fontSize=12.sp)
+                    }
+                    Slider(value=value,valueRange=0f..255f,
+                        onValueChange={updateChannel(index,it)},
+                        colors=SliderDefaults.colors(thumbColor=previewColor,activeTrackColor=previewColor))
+                }
+            }
+        }},
+        confirmButton={Button(enabled=parseThemeHex(hex)!=null,
+            onClick={onApply(themeHex(AndroidColor.parseColor(hex)))}) {Text("Use color")}},
+        dismissButton={TextButton(onClick=onDismiss){Text("Cancel")}}
+    )
 }
 
 // VIDEONIC_RECENT_ME_V5_20261019
@@ -3439,7 +4342,7 @@ private fun RecentVideoArtwork(video:LocalVideo,modifier:Modifier=Modifier) {
     LaunchedEffect(video.id) {
         if(thumbnail==null) thumbnail=withContext(Dispatchers.IO) {
             VideoThumbnailCache.get(thumbnailKey) ?: runCatching {
-                context.contentResolver.loadThumbnail(video.uri,android.util.Size(600,500),null)
+                loadVideoThumbnail(context,video.uri,600,500)
             }.getOrNull()?.also { VideoThumbnailCache.put(thumbnailKey,it) }
         }
     }
@@ -3456,12 +4359,13 @@ private fun RecentVideoArtwork(video:LocalVideo,modifier:Modifier=Modifier) {
 @Composable
 private fun RecentWatchRing(progress:Float,modifier:Modifier=Modifier) {
     val safeProgress=progress.coerceIn(0f,1f)
+    val accent=Accent
     Box(modifier.size(52.dp).clip(RoundedCornerShape(100)).background(Color.White),contentAlignment=Alignment.Center) {
         Canvas(Modifier.fillMaxSize().padding(4.dp)) {
             val lineWidth=4.dp.toPx()
             drawArc(color=Color(0xFFE1E5EC),startAngle=-90f,sweepAngle=360f,
                 useCenter=false,style=Stroke(width=lineWidth,cap=StrokeCap.Round))
-            if(safeProgress>0f) drawArc(color=Accent,startAngle=-90f,
+            if(safeProgress>0f) drawArc(color=accent,startAngle=-90f,
                 sweepAngle=360f*safeProgress,useCenter=false,
                 style=Stroke(width=lineWidth,cap=StrokeCap.Round))
         }
@@ -3593,6 +4497,11 @@ private fun VideonicBottomNavigation(selectedTab:String,glass:Boolean,onSelect:(
     val isDark = MaterialTheme.colorScheme.background.luminance() < .22f
     val barShape = RoundedCornerShape(38.dp)
     val labels = listOf("Videos", "Folders", "Recent", "Me")
+    val navigationIconSize=when {
+        LocalConfiguration.current.screenWidthDp<350 -> 18.dp
+        LocalConfiguration.current.screenWidthDp<400 -> 19.dp
+        else -> 20.dp
+    }
 
     // Preserve the pre-v10 Classic navigation exactly: this is not a visual redesign
     // of the normal navigation bar.
@@ -3613,7 +4522,7 @@ private fun VideonicBottomNavigation(selectedTab:String,glass:Boolean,onSelect:(
                         .clip(RoundedCornerShape(32.dp))
                         .background(if(selected) Accent else Color.Transparent)
                         .clickable { onSelect(name) }
-                        .padding(vertical=13.dp,horizontal=7.dp),
+                        .padding(vertical=11.dp,horizontal=7.dp),
                         horizontalArrangement=Arrangement.Center,
                         verticalAlignment=Alignment.CenterVertically) {
                         Icon(when(name) {"Videos"->Icons.Default.VideoLibrary;
@@ -3621,7 +4530,7 @@ private fun VideonicBottomNavigation(selectedTab:String,glass:Boolean,onSelect:(
                             "Recent"->Icons.Default.History;
                             else->Icons.Default.Person},name,
                             tint=if(selected)Color.White else Color(0xFF94A3B8),
-                            modifier=Modifier.size(24.dp))
+                            modifier=Modifier.size(navigationIconSize))
                         if(selected) {
                             Spacer(Modifier.width(6.dp))
                             Text(name,color=Color.White,fontWeight=FontWeight.Bold,fontSize=13.sp,
@@ -3691,7 +4600,7 @@ private fun VideonicBottomNavigation(selectedTab:String,glass:Boolean,onSelect:(
                         else->Icons.Default.Person},name,
                         tint=if(selected) selectedTint
                             else if(isDark) Color(0xFFD5DFEA) else Color(0xFF6C788A),
-                        modifier=Modifier.size(23.dp))
+                        modifier=Modifier.size(navigationIconSize))
                     if(selected) {
                         Spacer(Modifier.width(6.dp))
                         Text(name,color=selectedTint,fontWeight=FontWeight.SemiBold,
@@ -3718,14 +4627,11 @@ private fun PlayerCircleControl(
 @Composable
 private fun PlayerAction(icon: androidx.compose.ui.graphics.vector.ImageVector,label:String,compact:Boolean=false,onClick:()->Unit) {
     Column(horizontalAlignment=Alignment.CenterHorizontally) {
-        Surface(shape=RoundedCornerShape(100),color=Color.White.copy(alpha=.10f),
-            border=BorderStroke(1.dp,Color.White.copy(alpha=.14f)),
-            modifier=Modifier.size(if(compact) 40.dp else 54.dp)) {
-            IconButton(onClick=onClick,modifier=Modifier.clip(RoundedCornerShape(50))) {
-                Icon(icon,label,tint=Color.White,modifier=Modifier.size(if(compact) 19.dp else 22.dp))
-            }
+        IconButton(onClick=onClick,modifier=Modifier.size(if(compact) 40.dp else 44.dp)) {
+            Icon(icon,label,tint=Color.White,modifier=Modifier.size(if(compact) 16.dp else 18.dp))
         }
-        if(!compact) Text(label,color=Color.White,fontSize=11.sp,modifier=Modifier.padding(top=6.dp))
+        if(!compact) Text(label,color=Color.White,fontSize=10.sp,maxLines=1,
+            softWrap=false,overflow=TextOverflow.Ellipsis,modifier=Modifier.padding(top=5.dp))
     }
 }
 
@@ -3739,7 +4645,7 @@ private fun VideoThumb(video:LocalVideo,modifier:Modifier=Modifier) {
         LaunchedEffect(video.id) {
             if(thumbnail==null) thumbnail=withContext(Dispatchers.IO) {
                 VideoThumbnailCache.get(thumbnailKey) ?: runCatching {
-                    context.contentResolver.loadThumbnail(video.uri,android.util.Size(240,160),null)
+                    loadVideoThumbnail(context,video.uri,240,160)
                 }.getOrNull()?.also { VideoThumbnailCache.put(thumbnailKey,it) }
             }
         }
@@ -3784,6 +4690,7 @@ private fun VideosLibraryHome(
     sortLabel:String,
     query:String,
     showSearch:Boolean,
+    adsCanBeRequested:Boolean,
     library:LocalLibrary,
     selected:Set<Long>,
     onSelect:(Long)->Unit,
@@ -3862,7 +4769,17 @@ private fun VideosLibraryHome(
                     horizontalArrangement=Arrangement.spacedBy(10.dp),
                     verticalArrangement=Arrangement.spacedBy(11.dp)
                 ) {
-                    gridItems(videos) { video ->
+                    videos.forEachIndexed { index, video ->
+                        if(adsCanBeRequested && videos.size>VIDEO_FEED_AD_AFTER &&
+                            index==VIDEO_FEED_AD_AFTER) {
+                            item(
+                                key="videonic-native-video-ad",
+                                span={androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)}
+                            ) {
+                                NativeVideoAdCard()
+                            }
+                        }
+                        item(key=video.id) {
                         Surface(shape=RoundedCornerShape(20.dp),
                             color=MaterialTheme.colorScheme.surface,
                             tonalElevation=if(MaterialTheme.colorScheme.background.luminance()<.22f) 2.dp else 0.dp,
@@ -3904,6 +4821,7 @@ private fun VideosLibraryHome(
                                             overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f))
                                     }
                                 }
+                                }
                             }
                         }
                     }
@@ -3914,7 +4832,14 @@ private fun VideosLibraryHome(
                     contentPadding=PaddingValues(start=18.dp,end=18.dp,top=2.dp,bottom=84.dp),
                     verticalArrangement=Arrangement.spacedBy(4.dp)
                 ) {
-                    items(videos) { video ->
+                    videos.forEachIndexed { index, video ->
+                        if(adsCanBeRequested && videos.size>VIDEO_FEED_AD_AFTER &&
+                            index==VIDEO_FEED_AD_AFTER) {
+                            item(key="videonic-native-video-ad") {
+                                NativeVideoAdCard()
+                            }
+                        }
+                        item(key=video.id) {
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).combinedClickable(
                                 onClick={if(selected.isNotEmpty())onSelect(video.id) else onOpen(video)},
@@ -3941,6 +4866,7 @@ private fun VideosLibraryHome(
                             }
                         }
                         HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.13f))
+                        }
                     }
                 }
             }
@@ -3954,6 +4880,8 @@ private fun VideosLibraryHome(
         }
     }
 }
+
+private const val VIDEO_FEED_AD_AFTER=4
 
 @Composable
 private fun ColorFolderArt(accent:Color,pale:Color,modifier:Modifier=Modifier) {
@@ -3989,6 +4917,7 @@ private fun FolderLibraryHome(
     query:String,
     showSearch:Boolean,
     descending:Boolean,
+    adsCanBeRequested:Boolean,
     onToggleSearch:()->Unit,
     onToggleSort:()->Unit,
     onToggleGrid:()->Unit,
@@ -4041,6 +4970,14 @@ private fun FolderLibraryHome(
                 contentPadding=PaddingValues(start=18.dp,end=18.dp,top=8.dp,bottom=76.dp),
                 horizontalArrangement=Arrangement.spacedBy(10.dp),verticalArrangement=Arrangement.spacedBy(10.dp)
             ) {
+                if(adsCanBeRequested && folders.isNotEmpty()) {
+                    item(
+                        key="videonic-native-folders-ad",
+                        span={androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan)}
+                    ) {
+                        NativeVideoAdCard()
+                    }
+                }
                 gridItems(folders) { entry ->
                     val (pale,accent)=colorsFor(entry.first)
                     Surface(
@@ -4075,6 +5012,11 @@ private fun FolderLibraryHome(
                 contentPadding=PaddingValues(start=18.dp,end=18.dp,top=6.dp,bottom=76.dp),
                 verticalArrangement=Arrangement.spacedBy(6.dp)
             ) {
+                if(adsCanBeRequested && folders.isNotEmpty()) {
+                    item(key="videonic-native-folders-ad") {
+                        NativeVideoAdCard()
+                    }
+                }
                 items(folders) { entry ->
                     val (pale,accent)=colorsFor(entry.first)
                     Column {
@@ -4200,20 +5142,26 @@ private fun SettingsToggle(icon:androidx.compose.ui.graphics.vector.ImageVector,
 @Composable
 private fun MeScreen(videos:List<LocalVideo>,favorites:Set<String>,playlists:List<String>,library:LocalLibrary,open:(String)->Unit) {
     val storage=remember { deviceStorageInfo() }
+    val themePrimary=MaterialTheme.colorScheme.primary
+    val themeSecondary=MaterialTheme.colorScheme.secondary
     LazyColumn(contentPadding=PaddingValues(horizontal=20.dp,vertical=12.dp),
         verticalArrangement=Arrangement.spacedBy(15.dp)) {
         item {
             Surface(shape=RoundedCornerShape(28.dp),color=Color.Transparent) {
                 Column(Modifier.fillMaxWidth().background(
-                    Brush.linearGradient(listOf(Color(0xFF3B82F6),Color(0xFF4338CA))),
+                    Brush.linearGradient(listOf(themePrimary,themeSecondary)),
                     RoundedCornerShape(28.dp)).padding(20.dp)) {
                     Row(verticalAlignment=Alignment.CenterVertically) {
-                        Image(painterResource(R.drawable.videonic_brand),"Videonic Player",
-                            Modifier.size(58.dp).clip(RoundedCornerShape(14.dp)))
+                        Box(Modifier.size(58.dp).clip(RoundedCornerShape(14.dp))
+                            .background(Brush.linearGradient(listOf(themePrimary,themeSecondary))),
+                            contentAlignment=Alignment.Center) {
+                            Icon(Icons.Default.PlayArrow,"Videonic Player",tint=Color.White,
+                                modifier=Modifier.size(42.dp))
+                        }
                         Spacer(Modifier.width(14.dp))
                         Column {
                             Text("Videonic Player",color=Color.White,fontSize=24.sp,fontWeight=FontWeight.Bold)
-                            Text("Version 1.0.0",color=Color.White.copy(alpha=.8f),fontSize=13.sp)
+                            Text("Version ${BuildConfig.VERSION_NAME}",color=Color.White.copy(alpha=.8f),fontSize=13.sp)
                         }
                     }
                     Spacer(Modifier.height(20.dp))
@@ -4235,13 +5183,11 @@ private fun MeScreen(videos:List<LocalVideo>,favorites:Set<String>,playlists:Lis
                     CollectionTile("Favorites","${favorites.size} videos",Icons.Default.Favorite,
                         Color(0xFFFCE2E9),Color(0xFFE73559),Modifier.weight(1f)){open("Favorites")}
                     CollectionTile("Playlists","${playlists.size} lists",Icons.Default.PlaylistPlay,
-                        Color(0xFFDBEAFE),Accent,Modifier.weight(1f)){open("Playlists")}
+                        MaterialTheme.colorScheme.primaryContainer,Accent,Modifier.weight(1f)){open("Playlists")}
                 }
-                Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                    CollectionTile("Private Folder","PIN protected",Icons.Default.Lock,
-                        Color(0xFFE9DDFE),Color(0xFF7C3AED),Modifier.weight(1f)){open("Private Folder")}
+                if(Build.VERSION.SDK_INT>=30) Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     CollectionTile("Recycle Bin","Trashed videos",Icons.Default.DeleteOutline,
-                        Color(0xFFFFEAC5),Color(0xFFD97706),Modifier.weight(1f)){open("Recycle Bin")}
+                        Color(0xFFFFEAC5),Color(0xFFD97706),Modifier.fillMaxWidth()){open("Recycle Bin")}
                 }
             }
         }
@@ -4252,7 +5198,7 @@ private fun MeScreen(videos:List<LocalVideo>,favorites:Set<String>,playlists:Lis
                 shadowElevation=3.dp) {
                 Column {
                     ReferenceMeRow(Icons.Default.Settings,"Settings","Appearance and preferences",
-                        Accent,Color(0xFFDFEAFE)){open("Settings")}
+                        Accent,MaterialTheme.colorScheme.primaryContainer){open("Settings")}
                     HorizontalDivider(color=MaterialTheme.colorScheme.outline.copy(alpha=.22f))
                     ReferenceMeRow(Icons.Default.Info,"About","App information and legal",
                         Color(0xFF0D9488),Color(0xFFD6F5EE)){open("About")}
@@ -4260,7 +5206,7 @@ private fun MeScreen(videos:List<LocalVideo>,favorites:Set<String>,playlists:Lis
             }
         }
         item { ReferenceMeRow(Icons.Default.Email,"Support & Feedback","Get help or share an idea",
-            Accent,Color(0xFFDFEAFE)){open("Support & Feedback")} }
+            Accent,MaterialTheme.colorScheme.primaryContainer){open("Support & Feedback")} }
     }
 }
 @Composable
@@ -4305,7 +5251,7 @@ private fun ReferenceMeRow(icon:androidx.compose.ui.graphics.vector.ImageVector,
 }
 @Composable
 private fun MeEntry(icon:androidx.compose.ui.graphics.vector.ImageVector,title:String,subtitle:String,onClick:()->Unit) {
-    ReferenceMeRow(icon,title,subtitle,Accent,Color(0xFFDFEAFE),onClick)
+    ReferenceMeRow(icon,title,subtitle,Accent,MaterialTheme.colorScheme.primaryContainer,onClick)
 }
 
 
@@ -4497,12 +5443,12 @@ private fun DecoderChoiceSheet(
                         .clip(RoundedCornerShape(16.dp))
                         .clickable(enabled=!busy) { onChoose(choice) },
                     shape=RoundedCornerShape(16.dp),
-                    color=if(selected) Color(0xFF2563EB).copy(alpha=if(isPlayer).26f else .10f)
+                    color=if(selected) MaterialTheme.colorScheme.primary.copy(alpha=if(isPlayer).26f else .10f)
                         else if(isPlayer) Color(0xFF282535) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.55f)
                 ) {
                     Row(Modifier.fillMaxWidth().padding(horizontal=15.dp,vertical=16.dp),
                         verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Default.Memory,null,tint=if(selected)Color(0xFF72A3FF) else contentColor.copy(alpha=.65f))
+                        Icon(Icons.Default.Memory,null,tint=if(selected)MaterialTheme.colorScheme.primary else contentColor.copy(alpha=.65f))
                         Spacer(Modifier.width(13.dp))
                         Column(Modifier.weight(1f)) {
                             Text(name,color=contentColor,fontWeight=if(selected)FontWeight.Bold else FontWeight.Medium,fontSize=15.sp)
@@ -4670,19 +5616,8 @@ private fun AppearanceModePicker(mode:String,onChange:(String)->Unit) {
     }
 }
 
-@Composable
-private fun PrivateFolderScreen() {
-    Column(Modifier.fillMaxSize().padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
-        Icon(Icons.Default.Lock,null,tint=Accent,modifier=Modifier.size(64.dp))
-        Spacer(Modifier.height(16.dp))
-        Text("Private Folder",fontWeight=FontWeight.Bold,fontSize=22.sp)
-        Spacer(Modifier.height(8.dp))
-        Text("Secure importing and encrypted playback are not enabled in this build. Your videos have not been moved or hidden.",color=Muted)
-    }
-}
-
 private data class TrashedClip(val uri:Uri,val name:String,val size:Long,
-    val duration:Long,val expiresSeconds:Long?)
+    val duration:Long,val expiresSeconds:Long?,val legacyEntry:LegacyRecycleBin.Entry?=null)
 
 @Composable
 private fun TrashedClipArtwork(clip:TrashedClip,modifier:Modifier=Modifier) {
@@ -4690,7 +5625,7 @@ private fun TrashedClipArtwork(clip:TrashedClip,modifier:Modifier=Modifier) {
     var thumbnail by remember(clip.uri) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(clip.uri) {
         thumbnail=withContext(Dispatchers.IO) {
-            runCatching { context.contentResolver.loadThumbnail(clip.uri,android.util.Size(220,140),null) }.getOrNull()
+            runCatching { loadVideoThumbnail(context,clip.uri,220,140) }.getOrNull()
         }
     }
     Box(modifier.clip(RoundedCornerShape(17.dp))
@@ -4710,16 +5645,48 @@ private fun TrashedClipArtwork(clip:TrashedClip,modifier:Modifier=Modifier) {
 @Composable
 private fun RecycleBinScreen(onChanged:()->Unit={}) {
     val context=LocalContext.current
+    val scope=rememberCoroutineScope()
     var clips by remember { mutableStateOf<List<TrashedClip>>(emptyList()) }
     var busy by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var restoreTargets by remember { mutableStateOf<List<TrashedClip>>(emptyList()) }
+    var pendingLegacyRestore by remember { mutableStateOf<List<TrashedClip>>(emptyList()) }
     var deleteTargets by remember { mutableStateOf<List<TrashedClip>>(emptyList()) }
+    var pendingLegacyDelete by remember { mutableStateOf<List<TrashedClip>>(emptyList()) }
     var confirmEmpty by remember { mutableStateOf(false) }
     var selectionMode by remember { mutableStateOf(false) }
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
     var reload by remember { mutableIntStateOf(0) }
     val selectedClips=clips.filter { it.uri.toString() in selectedUris }
+
+    fun restoreLegacyTargets(targets:List<TrashedClip>) {
+        scope.launch {
+            val result=withContext(Dispatchers.IO) { runCatching {
+                targets.forEach { clip ->
+                    LegacyRecycleBin(context).restore(clip.legacyEntry
+                        ?: error("Recycle Bin entry is no longer available"))
+                }
+            } }
+            result.onSuccess {
+                error=null
+                onChanged()
+                selectedUris=emptySet()
+                selectionMode=false
+            }.onFailure { error=it.localizedMessage ?: "Restore failed" }
+            pendingLegacyRestore=emptyList()
+            reload++
+        }
+    }
+    val legacyRestorePermissionLauncher=rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()) { granted ->
+        val targets=pendingLegacyRestore
+        pendingLegacyRestore=emptyList()
+        if(granted) restoreLegacyTargets(targets)
+        else {
+            error="Storage permission is required to restore videos on this Android version"
+            reload++
+        }
+    }
 
     val restoreLauncher=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if(result.resultCode!=Activity.RESULT_OK) error="Android did not approve the restore request"
@@ -4732,15 +5699,37 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
         reload++
     }
     val deleteLauncher=rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        if(result.resultCode!=Activity.RESULT_OK) error="Permanent deletion was cancelled or denied"
-        else {
-            onChanged()
-            selectedUris=emptySet()
-            selectionMode=false
+        if(result.resultCode!=Activity.RESULT_OK) {
+            pendingLegacyDelete=emptyList()
+            error="Permanent deletion was cancelled or denied"
+            reload++
+        } else {
+            val localTargets=pendingLegacyDelete
+            pendingLegacyDelete=emptyList()
+            if(localTargets.isNotEmpty()) {
+                scope.launch {
+                    val localResult=withContext(Dispatchers.IO) { runCatching {
+                        localTargets.forEach { clip ->
+                            LegacyRecycleBin(context).remove(clip.legacyEntry
+                                ?: error("Recycle Bin entry is no longer available"))
+                        }
+                    } }
+                    localResult.onSuccess { error=null }
+                        .onFailure { error=it.localizedMessage }
+                    onChanged()
+                    selectedUris=emptySet()
+                    selectionMode=false
+                    reload++
+                }
+            } else {
+                onChanged()
+                selectedUris=emptySet()
+                selectionMode=false
+                reload++
+            }
         }
         deleteTargets=emptyList()
         confirmEmpty=false
-        reload++
     }
     LaunchedEffect(reload) {
         busy=true
@@ -4766,12 +5755,26 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
                         ))
                     }
                 }
-                found
+                val appManaged=LegacyRecycleBin(context).entries().map { entry ->
+                    TrashedClip(Uri.fromFile(entry.file),entry.name,entry.size,
+                        entry.duration,null,entry)
+                }
+                found+appManaged
             } }
             clips=result.getOrDefault(emptyList())
             error=result.exceptionOrNull()?.localizedMessage
             selectedUris=selectedUris.intersect(clips.map{it.uri.toString()}.toSet())
-        } else error="Android 11 or later is required for the system Recycle Bin"
+        } else {
+            val result=withContext(Dispatchers.IO) { runCatching {
+                LegacyRecycleBin(context).entries().map { entry ->
+                    TrashedClip(Uri.fromFile(entry.file),entry.name,entry.size,
+                        entry.duration,null,entry)
+                }
+            } }
+            clips=result.getOrDefault(emptyList())
+            error=result.exceptionOrNull()?.localizedMessage
+            selectedUris=selectedUris.intersect(clips.map{it.uri.toString()}.toSet())
+        }
         busy=false
     }
     Column(Modifier.fillMaxSize().padding(horizontal=20.dp,vertical=12.dp),
@@ -4830,7 +5833,7 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
             busy -> Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){CircularProgressIndicator()}
             error!=null -> Column(Modifier.fillMaxWidth().padding(20.dp),horizontalAlignment=Alignment.CenterHorizontally) {
                 Icon(Icons.Default.ErrorOutline,null,tint=MaterialTheme.colorScheme.error,modifier=Modifier.size(38.dp))
-                Text("Unable to load Android trash",fontWeight=FontWeight.Bold)
+                Text("Unable to load Recycle Bin",fontWeight=FontWeight.Bold)
                 Text(error.orEmpty(),color=Muted)
                 OutlinedButton(onClick={reload++}){Text("Retry")}
             }
@@ -4846,8 +5849,7 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
                 contentPadding=PaddingValues(bottom=24.dp)) {
                 items(clips,key={it.uri.toString()}) { clip ->
                     val checked=clip.uri.toString() in selectedUris
-                    val rowColor=if(checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha=.55f)
-                        else MaterialTheme.colorScheme.surface
+                    val rowColor=MaterialTheme.colorScheme.surface
                     Surface(shape=RoundedCornerShape(22.dp),color=rowColor,shadowElevation=2.dp) {
                         Row(Modifier.fillMaxWidth().combinedClickable(
                             onClick={
@@ -4881,24 +5883,31 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
                                 } ?: "In device trash"
                                 Text("${fileSize(clip.size)} · $remaining",color=Muted,fontSize=11.sp,maxLines=2,
                                     overflow=TextOverflow.Ellipsis)
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            if(!selectionMode) {
-                                Row(horizontalArrangement=Arrangement.spacedBy(2.dp),verticalAlignment=Alignment.CenterVertically) {
-                                    IconButton(onClick={restoreTargets=listOf(clip)},modifier=Modifier.size(39.dp)) {
-                                        Icon(Icons.Default.Restore,"Restore ${clip.name}",tint=Accent,
-                                            modifier=Modifier.size(22.dp))
+                                if(!selectionMode) Row(verticalAlignment=Alignment.CenterVertically) {
+                                    TextButton(onClick={restoreTargets=listOf(clip)},
+                                        contentPadding=PaddingValues(horizontal=4.dp,vertical=0.dp)) {
+                                        Icon(Icons.Default.Restore,"Restore ${clip.name}",
+                                            modifier=Modifier.size(17.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Restore",fontSize=12.sp)
                                     }
-                                    IconButton(onClick={deleteTargets=listOf(clip)},modifier=Modifier.size(39.dp)) {
+                                    IconButton(onClick={deleteTargets=listOf(clip)},
+                                        modifier=Modifier.size(34.dp)) {
                                         Icon(Icons.Default.DeleteForever,"Permanently delete ${clip.name}",
-                                            tint=MaterialTheme.colorScheme.error,modifier=Modifier.size(22.dp))
+                                            tint=MaterialTheme.colorScheme.error,
+                                            modifier=Modifier.size(19.dp))
                                     }
                                 }
-                            } else {
-                                Checkbox(checked=checked,onCheckedChange={ value ->
+                            }
+                            if(selectionMode) {
+                                IconButton(onClick={
+                                    val value=!checked
                                     selectedUris=if(value) selectedUris+clip.uri.toString()
                                         else selectedUris-clip.uri.toString()
-                                },modifier=Modifier.size(40.dp))
+                                },modifier=Modifier.size(40.dp)) {
+                                    Icon(if(checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        if(checked) "Selected" else "Not selected",tint=Accent)
+                                }
                             }
                         }
                     }
@@ -4909,13 +5918,50 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
     if(restoreTargets.isNotEmpty()) AlertDialog(onDismissRequest={restoreTargets=emptyList()},
         shape=RoundedCornerShape(26.dp),
         title={Text(if(restoreTargets.size==1) "Restore this video?" else "Restore ${restoreTargets.size} videos?")},
-        text={Text("Restore selected videos to their original locations? Android may ask for approval.")},
+        text={Text(if(Build.VERSION.SDK_INT>=30)
+            "Restore selected videos to their original locations? Android may ask for approval."
+            else "Restore selected videos to their original locations in Movies/Videonic.")},
         confirmButton={Button(onClick={
-            if(Build.VERSION.SDK_INT>=30) runCatching {
-                val pending=MediaStore.createTrashRequest(context.contentResolver,restoreTargets.map{it.uri},false)
-                restoreLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+            val targets=restoreTargets
+            val (localTargets,nativeTargets)=targets.partition { it.legacyEntry!=null }
+            if(localTargets.isNotEmpty() && Build.VERSION.SDK_INT<=28 &&
+                ContextCompat.checkSelfPermission(context,Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    !=PackageManager.PERMISSION_GRANTED) {
+                pendingLegacyRestore=localTargets
+                legacyRestorePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                 restoreTargets=emptyList()
-            }.onFailure{error=it.localizedMessage;restoreTargets=emptyList()}
+            } else {
+                scope.launch {
+                    val result=withContext(Dispatchers.IO) { runCatching {
+                        localTargets.forEach { clip ->
+                            LegacyRecycleBin(context).restore(clip.legacyEntry
+                                ?: error("Recycle Bin entry is no longer available"))
+                        }
+                    } }
+                    if(result.isFailure) {
+                        error=result.exceptionOrNull()?.localizedMessage ?: "Restore failed"
+                        restoreTargets=emptyList()
+                        reload++
+                        return@launch
+                    }
+                    onChanged()
+                    if(nativeTargets.isNotEmpty()) runCatching {
+                        val pending=MediaStore.createTrashRequest(context.contentResolver,
+                            nativeTargets.map{it.uri},false)
+                        restoreLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
+                    }.onFailure {
+                        error=it.localizedMessage
+                        restoreTargets=emptyList()
+                        reload++
+                    } else {
+                        error=null
+                        selectedUris=emptySet()
+                        selectionMode=false
+                        restoreTargets=emptyList()
+                        reload++
+                    }
+                }
+            }
         }){Text("Restore")}},
         dismissButton={TextButton(onClick={restoreTargets=emptyList()}){Text("Cancel")}})
 
@@ -4925,14 +5971,37 @@ private fun RecycleBinScreen(onChanged:()->Unit={}) {
             shape=RoundedCornerShape(26.dp),
             title={Text(if(confirmEmpty) "Empty Recycle Bin?" else if(requested.size==1)
                 "Permanently delete this video?" else "Permanently delete ${requested.size} videos?")},
-            text={Text("This permanently deletes ${requested.size} video${if(requested.size==1) "" else "s"}. It cannot be undone. Android will ask you to approve deletion.")},
+            text={Text(if(Build.VERSION.SDK_INT>=30)
+                "This permanently deletes ${requested.size} video${if(requested.size==1) "" else "s"}. It cannot be undone. Android will ask you to approve deletion."
+                else "This permanently deletes ${requested.size} video${if(requested.size==1) "" else "s"} from this device. It cannot be undone.")},
             confirmButton={Button(onClick={
-                if(Build.VERSION.SDK_INT>=30) runCatching {
-                    val pending=MediaStore.createDeleteRequest(context.contentResolver,requested.map{it.uri})
+                val (localTargets,nativeTargets)=requested.partition { it.legacyEntry!=null }
+                if(nativeTargets.isNotEmpty()) runCatching {
+                    pendingLegacyDelete=localTargets
+                    val pending=MediaStore.createDeleteRequest(context.contentResolver,nativeTargets.map{it.uri})
                     deleteLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
                     confirmEmpty=false
                     deleteTargets=emptyList()
-                }.onFailure{error=it.localizedMessage;confirmEmpty=false;deleteTargets=emptyList()}
+                }.onFailure{
+                    pendingLegacyDelete=emptyList()
+                    error=it.localizedMessage;confirmEmpty=false;deleteTargets=emptyList()
+                } else scope.launch {
+                    val result=withContext(Dispatchers.IO) { runCatching {
+                        localTargets.forEach { clip ->
+                            LegacyRecycleBin(context).remove(clip.legacyEntry
+                                ?: error("Recycle Bin entry is no longer available"))
+                        }
+                    } }
+                    result.onSuccess {
+                        error=null
+                        onChanged()
+                        selectedUris=emptySet()
+                        selectionMode=false
+                    }.onFailure { error=it.localizedMessage }
+                    confirmEmpty=false
+                    deleteTargets=emptyList()
+                    reload++
+                }
             },colors=ButtonDefaults.buttonColors(containerColor=MaterialTheme.colorScheme.error)) {
                 Text("Delete permanently")
             }},dismissButton={TextButton(onClick={confirmEmpty=false;deleteTargets=emptyList()}){Text("Cancel")}})
@@ -4946,9 +6015,10 @@ private fun PolicyScreen(page:String) {
             "Overview" to "Videonic Player is a local video player. This description applies to this Android build. It is not a substitute for the developer's published Google Play privacy policy.",
             "Media library" to "If you allow video access, the app reads filenames, durations, file sizes and media locations through Android MediaStore to display videos and play the files you choose. The app does not upload your videos as part of normal playback.",
             "Preferences and history" to "Favorites, playlists, watch positions, view preferences and playback settings are stored on your device in application storage. They may be erased if you clear app data or uninstall the app.",
+            "Ads and consent" to "Google Mobile Ads may collect and process device identifiers, IP address, app and device information, and ad interaction data to provide, measure and protect advertising. Google's User Messaging Platform is used to request or update consent where required. When available, you can revisit your choices from About > Privacy options. Review Google's privacy information at https://policies.google.com/privacy.",
             "Sharing and feedback" to "Sharing uses Android's chooser. Feedback opens an email application so you can review and send your message. Emails you send may contain the issue description and basic device details. Your email provider handles delivery under its own privacy practices.",
             "Permission control" to "You can revoke media access in Android Settings. Renaming, trashing or deleting other apps' media may require Android's separate consent dialog. The app does not request unrestricted all-files access.",
-            "Security and changes" to "A device can still be accessed by other apps with their own permissions. Do not use a collection marked unavailable as a secure vault. This information should be updated if analytics, ads, crash reporting or an online backend is introduced."
+            "Security and changes" to "A device can still be accessed by other apps with their own permissions. Do not use a collection marked unavailable as a secure vault. Keep this summary, the published privacy policy and the Google Play Data safety form accurate as the app and its services change."
         )
         "Terms of Use" -> listOf(
             "Purpose" to "Use Videonic Player to browse and play media that you own or are authorized to access.",

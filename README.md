@@ -11,7 +11,7 @@ This is a native Kotlin/Compose Android starter containing MediaStore video disc
 4. The debug APK can be installed for testing. The release AAB generated without signing configuration is **unsigned and not Play Store upload-ready**.
 
 ## Codespaces
-Open the repository in Codespaces. The included devcontainer supplies Java. For builds, the GitHub Actions workflow installs the Android SDK and Gradle. Codespaces local builds additionally require Android SDK command-line tools, platform 36, build tools 36 and Gradle 8.11.1.
+Open the repository in Codespaces. Use the included Gradle wrapper (`./gradlew`), which downloads Gradle 9.1.0 required by Android Gradle Plugin 9.0.1. Local builds require Java 17 or newer and Android SDK platform 36; release builds enable R8 code and optimized resource shrinking.
 
 ## Known limitations
 - This source has **not been compiled or run** in the current environment (Android SDK/Gradle and network are unavailable).

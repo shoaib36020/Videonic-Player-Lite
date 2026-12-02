@@ -112,7 +112,7 @@ build_release() {
   cd "$PROJECT_DIR"
   gradle :app:bundleRelease \
     --no-daemon --max-workers=1 --no-parallel --no-configuration-cache \
-    '-Dorg.gradle.jvmargs=-Xmx1024m -XX:MaxMetaspaceSize=384m -XX:+UseSerialGC' \
+    '-Dorg.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=384m -XX:+UseSerialGC' \
     '-Pkotlin.compiler.execution.strategy=in-process'
   [ -s "$RAW_BUNDLE" ] || fail "Gradle finished but $RAW_BUNDLE does not exist"
   if is_signed "$RAW_BUNDLE"; then
